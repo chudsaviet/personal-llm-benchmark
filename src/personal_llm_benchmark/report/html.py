@@ -57,14 +57,15 @@ _JS = """
     return cell.getAttribute('data-v');
   }
 
-  function compare(a, b, numeric) {
+  // Unknown numbers (empty data-v) sort last in both directions.
+  function compare(a, b, numeric, dir) {
     if (numeric) {
       var x = parseFloat(a), y = parseFloat(b);
       var xn = isNaN(x), yn = isNaN(y);
       if (xn || yn) return xn === yn ? 0 : (xn ? 1 : -1);
-      return x - y;
+      return dir * (x - y);
     }
-    return a.localeCompare(b);
+    return dir * a.localeCompare(b);
   }
 
   function applyFilter() {
@@ -86,7 +87,7 @@ _JS = """
     var dir = (sortState.col === col) ? -sortState.dir : (numeric ? -1 : 1);
     sortState = { col: col, dir: dir };
     var sorted = groups.slice().sort(function (g1, g2) {
-      return dir * compare(cellValue(g1, col), cellValue(g2, col), numeric);
+      return compare(cellValue(g1, col), cellValue(g2, col), numeric, dir);
     });
     sorted.forEach(function (group) { table.appendChild(group); });
     groups = sorted;

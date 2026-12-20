@@ -135,8 +135,19 @@ class ChatClient:
                             status_code=exc.status_code,
                         ) from None
                     failure = f"HTTP {exc.status_code}"
+                except openai.APIError as exc:
+                    # Such as a reply body the SDK cannot validate: not transient.
+                    raise ClientError(f"model {model}: {type(exc).__name__}, not retried") from None
                 else:
-                    return _to_result(response, time.perf_counter() - start)
+                    latency_s = time.perf_counter() - start
+                    try:
+                        return _to_result(response, latency_s)
+                    except AttributeError, IndexError, KeyError, TypeError:
+                        # A 200 reply without a usable choice (some servers send an
+                        # error object with status 200). Fail this request, not the stage.
+                        raise ClientError(
+                            f"model {model}: malformed chat completion reply, not retried"
+                        ) from None
                 if attempt + 1 < attempts:
                     await self._sleep(self._backoff(attempt))
             raise ClientError(f"model {model}: gave up after {attempts} attempts ({failure})")

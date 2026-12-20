@@ -1,4 +1,9 @@
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.report import (
@@ -185,3 +190,54 @@ def test_write_reports_writes_three_files(tmp_path):
     assert (run.path / "report.html").read_text(encoding="utf-8") == format_html(summary)
     assert '"incomplete": true' in (run.path / "summary.json").read_text(encoding="utf-8")
     assert "Made-up question one" not in (run.path / "summary.json").read_text(encoding="utf-8")
+
+
+def test_markdown_keeps_names_with_newlines_on_one_line():
+    questions = _questions()
+    questions[1] = Question(
+        id=UUIDS[1],
+        name="Made-up bad\n# not a heading",
+        question="q",
+        answer="a",
+        source="example\napp",
+        file=Path("personal/questions/example-app.yaml"),
+        tags=("cooking",),
+    )
+    summary = build_summary(
+        run={"name": "r"},
+        judge_label=JUDGE,
+        threshold=0.3,
+        questions=questions,
+        answers={UUIDS[1]: {"status": "ok", "answer": f"Made-up candidate two {HOSTILE}"}},
+        verdicts={(UUIDS[1], 0): _verdict(UUIDS[1], 0, 0.1, "r")},
+    )
+    text = format_markdown(summary)
+    assert "### Made-up bad # not a heading\n" in text
+    assert "- source: example app\n" in text
+    assert "| example app |" in text
+    assert "\n# not a heading" not in text
+
+
+def _js_compare():
+    """The page's comparator, pulled out of the inline script."""
+    from personal_llm_benchmark.report.html import _JS
+
+    start = _JS.index("function compare(")
+    end = _JS.index("\n  }\n", start) + len("\n  }\n")
+    return _JS[start:end]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_html_sort_puts_unknown_numbers_last_in_both_directions():
+    script = (
+        _js_compare()
+        + "var v = ['', '2.0', '1.0', ''];"
+        + "var out = [1, -1].map(function (d) {"
+        + "  return v.slice().sort(function (a, b) { return compare(a, b, true, d); });"
+        + "});"
+        + "console.log(JSON.stringify(out));"
+    )
+    result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    ascending, descending = json.loads(result.stdout)
+    assert ascending == ["1.0", "2.0", "", ""]
+    assert descending == ["2.0", "1.0", "", ""]

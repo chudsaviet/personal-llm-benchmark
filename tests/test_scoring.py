@@ -241,3 +241,32 @@ def _build(questions, answers, verdicts, threshold=0.3):
         answers=answers,
         verdicts=verdicts,
     )
+
+
+def test_answer_to_an_older_question_text_is_not_scored():
+    from personal_llm_benchmark.answer import question_sha256
+
+    current, edited = question(0), question(1)
+    answers = {
+        current.id: {**_answer(), "question_sha256": question_sha256(current)},
+        edited.id: {**_answer(), "question_sha256": sha256_text("an older question text")},
+    }
+    verdicts = {
+        (current.id, 0): _verdict(current.id, 0, 0.9),
+        (edited.id, 0): _verdict(edited.id, 0, 0.1),
+    }
+    summary = _build([current, edited], answers, verdicts)
+    assert [item.id for item in summary.items] == [current.id]
+    assert summary.unjudged_ids == (edited.id,)
+    assert summary.score == pytest.approx(0.9)
+
+
+def test_repeated_tag_counts_an_item_once_in_its_group():
+    a = question(0, tags=("coding", "coding"))
+    b = question(1, tags=("coding",))
+    answers = {a.id: _answer(), b.id: _answer()}
+    verdicts = {(a.id, 0): _verdict(a.id, 0, 0.1), (b.id, 0): _verdict(b.id, 0, 0.9)}
+    coding = _build([a, b], answers, verdicts).by_tag["coding"]
+    assert coding.item_count == 2
+    assert coding.score == pytest.approx(0.5)
+    assert coding.failure_rate == pytest.approx(0.5)

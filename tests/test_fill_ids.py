@@ -114,3 +114,12 @@ def test_cli_fill_ids_subcommand(tmp_path, capsys):
     path = write(tmp_path, TEMPLATE.format(keep=KEEP_ID))
     assert cli.main(["fill-ids", str(path)]) == 0
     assert "GENERATE" not in path.read_text(encoding="utf-8")
+
+
+def test_main_reports_file_that_is_not_utf8_and_continues(tmp_path, capsys):
+    bad = tmp_path / "bad.yaml"
+    bad.write_bytes(b"schema_version: 1\nsource: caf\xe9\nitems: []\n")
+    good = write(tmp_path, TEMPLATE.format(keep=KEEP_ID))
+    assert main([str(bad), str(good)]) == 1
+    assert "bad.yaml" in capsys.readouterr().err
+    assert "GENERATE" not in good.read_text(encoding="utf-8")

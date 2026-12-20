@@ -135,7 +135,7 @@ def main(argv=None) -> int:
     for path in files:
         try:
             count = fill_file(path)
-        except (FillError, yaml.YAMLError, OSError) as e:
+        except (FillError, yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             print(
                 f"error: {e}" if isinstance(e, FillError) else f"error: {path}: {e}",
                 file=sys.stderr,

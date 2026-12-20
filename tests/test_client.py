@@ -194,3 +194,23 @@ async def test_semaphore_limits_requests_in_flight(concurrency: int):
     assert [r.answer for r in results] == ["ok"] * 4
     assert len(endpoint.requests) == 4
     assert endpoint.max_in_flight == concurrency
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"message": "context too long", "type": "fake_error"}},
+        {"id": "x", "object": "chat.completion", "created": 0, "model": "m", "choices": []},
+    ],
+)
+async def test_malformed_200_reply_raises_client_error_not_crash(body):
+    endpoint = FakeEndpoint(script=[(200, body)])
+    client = make_client(endpoint, [])
+
+    with pytest.raises(ClientError, match="malformed") as excinfo:
+        await client.chat(model="m", messages=MESSAGES, params=PARAMS)
+    await client.aclose()
+
+    assert excinfo.value.status_code is None
+    assert "tea" not in str(excinfo.value)
+    assert len(endpoint.requests) == 1

@@ -281,6 +281,29 @@ async def test_raising_samples_adds_only_missing_samples(tmp_path):
     assert sorted(verdicts(run)) == [(Q1, 0), (Q1, 1), (Q1, 2), (Q2, 0), (Q2, 1), (Q2, 2)]
 
 
+async def test_ok_verdicts_for_a_replaced_answer_are_judged_again(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Old candidate."})
+    questions = [make_question(Q1)]
+
+    await judge_run(run, client, questions=questions, samples=2)
+    assert len(endpoint.requests) == 2
+    # The item is answered again (for example with --reanswer-changed).
+    append_jsonl(
+        run.answers_path,
+        {"id": Q1, "status": "ok", "answer": "New candidate.", "question_sha256": "1" * 64},
+    )
+    stats = await judge_run(run, client, questions=questions, samples=2)
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped) == (2, 0)
+    assert len(endpoint.requests) == 4
+    assert "New candidate." in endpoint.requests[-1]["messages"][0]["content"]
+    new_sha = sha256_text("New candidate.")
+    assert {v["answer_sha256"] for v in verdicts(run).values()} == {new_sha}
+
+
 async def test_errors_are_recorded_not_ok_and_retried_on_resume(tmp_path):
     failing = FakeEndpoint(handler=lambda body, i: (401, error_body("bad key")))
     client = make_client(failing)

@@ -90,7 +90,7 @@ def _fail(path: Path, where: str, message: str) -> None:
 def _load_file(path: Path, seen: dict[str, str]) -> list[Question]:
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise QuestionError(f"{path}: {e}") from e
     except yaml.YAMLError as e:
         raise QuestionError(f"{path}: invalid YAML: {e}") from e

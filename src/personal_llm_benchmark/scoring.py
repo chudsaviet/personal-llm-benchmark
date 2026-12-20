@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from personal_llm_benchmark.answer import question_sha256
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
@@ -175,7 +176,8 @@ def breakdown(items: Sequence[ItemResult], threshold: float, *, by: str) -> dict
         raise ValueError(f"unknown breakdown: {by!r}")
     groups: dict[str, list[ItemResult]] = {}
     for item in items:
-        keys = item.tags if by == "tags" else (item.source,)
+        # dict.fromkeys drops repeated tags, so an item counts once per group.
+        keys = dict.fromkeys(item.tags) if by == "tags" else (item.source,)
         for key in keys:
             groups.setdefault(key, []).append(item)
     return {name: group_stats(name, members, threshold) for name, members in sorted(groups.items())}
@@ -201,8 +203,9 @@ def build_summary(
     """Build the summary from already-read records. Pure: no files are touched.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
-    ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, and a
-    verdict counts only when it judged the candidate answer that is still current.
+    ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, an answer
+    counts only when it answered the current question text, and a verdict counts only
+    when it judged the candidate answer that is still current.
     """
     samples_by_id: dict[str, dict[int, Mapping[str, Any]]] = {}
     for (item_id, sample), verdict in verdicts.items():
@@ -246,6 +249,9 @@ def _judged_item(
 ) -> ItemResult | None:
     if answer is None or answer.get("status") != "ok":
         return None
+    recorded_hash = answer.get("question_sha256")
+    if recorded_hash is not None and recorded_hash != question_sha256(question):
+        return None  # answered an older version of the question
     candidate = answer.get("answer")
     if not isinstance(candidate, str):
         return None

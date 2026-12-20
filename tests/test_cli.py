@@ -138,3 +138,35 @@ def test_stages_run_separately_on_one_run_directory(tmp_path, fake, capsys):
 
     assert (run_dir / "summary.json").is_file()
     assert "answer: 4 answered" in capsys.readouterr().out
+
+
+def test_no_subcommand_prints_help(capsys):
+    assert main([]) == 0
+    assert "usage:" in capsys.readouterr().out
+
+
+def test_stages_on_a_limited_run_cover_only_its_items(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    assert main(["answer", *_args(config, questions, "--model", "under", "--limit", "2")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+
+    assert main(["judge", *_args(config, questions, "--run", str(run_dir))]) == 0
+    assert main(["report", *_args(config, questions, "--run", str(run_dir))]) == 0
+
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary["items"]) == 2
+    assert summary["incomplete"] is False
+
+
+def test_answer_on_run_with_other_model_exits_2(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    assert main(["answer", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+    requests_before = len(fake.requests)
+    capsys.readouterr()
+
+    code = main(["answer", *_args(config, questions, "--run", str(run_dir), "--model", "judge-m")])
+
+    assert code == 2
+    assert "does not match" in capsys.readouterr().err
+    assert len(fake.requests) == requests_before

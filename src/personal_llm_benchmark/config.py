@@ -86,7 +86,7 @@ def load_config(path: str | os.PathLike = DEFAULT_CONFIG_PATH) -> Config:
     path = Path(path)
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"{path}: {e}") from e
     except yaml.YAMLError as e:
         raise ConfigError(f"{path}: invalid YAML: {e}") from e
@@ -329,8 +329,7 @@ def _number(
     exclusive: bool = False,
 ) -> float:
     value = body.get(key, default)
-    too_small = value <= minimum if exclusive else value < minimum
-    if not _is_number(value) or too_small:
+    if not _is_number(value) or (value <= minimum if exclusive else value < minimum):
         bound = f"> {minimum}" if exclusive else f">= {minimum}"
         _fail(path, where, f"{key} must be a number {bound}")
     return float(value)

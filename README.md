@@ -31,7 +31,8 @@ uv run ruff check .     # lint
 ## Configure
 
 Copy your question files into `personal/questions/` (see
-[FORMAT.md](FORMAT.md)). Items that have no `id` yet can be filled in with:
+[FORMAT.md](FORMAT.md)). Items written with the placeholder `id: GENERATE`
+(as the extraction prompt asks) get random UUIDv4 ids with:
 
 ```sh
 uv run personal-llm-benchmark fill-ids
@@ -99,9 +100,11 @@ Completions API, so the benchmark talks to it directly.
    ```
 
 Useful options: `--tag coding` to limit questions by tag, `--limit 20` to try
-a few first, `--samples 1` for a cheaper judge, and `--reanswer-changed` after
-you edit a question. Each stage can also run alone (`answer`, `judge`,
-`report`); see `--help`.
+a few first, and `--samples 1` for a cheaper judge. Each stage can also run
+alone (`answer`, `judge`, `report`), on a new run or on an existing one with
+`--run DIR`; see `--help`. A stage on an existing run covers only that run's
+items. After you edit a question, `answer --run DIR --reanswer-changed`
+answers it again in that run.
 
 ## How it works
 

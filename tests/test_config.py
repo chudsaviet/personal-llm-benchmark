@@ -393,3 +393,17 @@ def test_load_dotenv_file_sets_missing_variables_and_keeps_existing(monkeypatch,
 
 def test_load_dotenv_file_missing_is_not_an_error(tmp_path):
     assert load_dotenv_file(tmp_path / "missing.env") is False
+
+
+@pytest.mark.parametrize("value", ["'600'", "null", "[1]"])
+def test_retry_number_of_wrong_type_is_a_config_error(tmp_path, value):
+    text = edit("timeout_s: 600", f"timeout_s: {value}")
+    with pytest.raises(ConfigError, match="retry: timeout_s must be a number > 0"):
+        load_config(write(tmp_path, text))
+
+
+def test_config_that_is_not_utf8_is_a_config_error(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_bytes(b"schema_version: 1\n# \xff\xfe\n")
+    with pytest.raises(ConfigError, match="config.yaml"):
+        load_config(path)

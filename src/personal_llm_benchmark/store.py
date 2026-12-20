@@ -143,9 +143,11 @@ def read_jsonl_latest(path: Path, key: str | tuple[str, ...]) -> dict[Any, dict[
     if not path.exists():
         return {}
     keys = (key,) if isinstance(key, str) else key
-    text = path.read_text(encoding="utf-8")
+    # Read bytes and decode per line: a crash mid-write can cut a multi-byte UTF-8
+    # character in the partial tail, which must not make the whole file unreadable.
+    data = path.read_bytes()
     # Every record is written with its newline, so text after the last newline is partial.
-    lines = text.split("\n")[:-1]
+    lines = data.split(b"\n")[:-1]
     last_index = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
 
     latest: dict[Any, dict[str, Any]] = {}
@@ -153,8 +155,8 @@ def read_jsonl_latest(path: Path, key: str | tuple[str, ...]) -> dict[Any, dict[
         if not line.strip():
             continue
         try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
+            record = json.loads(line.decode("utf-8"))
+        except UnicodeDecodeError, json.JSONDecodeError:
             if index == last_index:
                 break
             raise ValueError(f"{path}: corrupted record on line {index + 1}") from None

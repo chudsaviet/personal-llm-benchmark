@@ -151,11 +151,12 @@ def _layout(
         ["failure rate", *(_pct(c.failure_rate) for c in comparison.runs)],
     ]
     if comparison.tags:
-        first = comparison.runs[0]
         tag_headers = ["tag", "items", *labels]
         tag_rows = []
         for tag in comparison.tags:
-            count = first.by_tag[tag].items if tag in first.by_tag else 0
+            # The first run that has the tag gives the count: a run whose items lack
+            # the tag would otherwise show 0 next to another run's score.
+            count = next((c.by_tag[tag].items for c in comparison.runs if tag in c.by_tag), 0)
             cells = [
                 _num(c.by_tag[tag].score) if tag in c.by_tag else "n/a" for c in comparison.runs
             ]
@@ -198,7 +199,7 @@ def format_terminal(comparison: Comparison) -> str:
 
 
 def _md_row(cells: Sequence[str]) -> str:
-    return "| " + " | ".join(cell.replace("|", "\\|") for cell in cells) + " |"
+    return "| " + " | ".join(" ".join(c.split()).replace("|", "\\|") for c in cells) + " |"
 
 
 def format_markdown(comparison: Comparison) -> str:

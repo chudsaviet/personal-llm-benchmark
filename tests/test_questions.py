@@ -266,3 +266,9 @@ def test_source_must_be_string(tmp_path):
     write(tmp_path, VALID.replace("source: example-app", "source: [a]"))
     with pytest.raises(QuestionError, match="source must be a string"):
         load_questions(tmp_path)
+
+
+def test_file_that_is_not_utf8_names_file(tmp_path):
+    (tmp_path / "latin1.yaml").write_bytes(b"schema_version: 1\nsource: caf\xe9\nitems: []\n")
+    with pytest.raises(QuestionError, match="latin1.yaml"):
+        load_questions(tmp_path)

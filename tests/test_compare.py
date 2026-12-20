@@ -116,3 +116,17 @@ def test_terminal_and_markdown_output(tmp_path):
     target = tmp_path / "out.md"
     write_markdown(target, comparison)
     assert target.read_text(encoding="utf-8") == markdown
+
+
+def test_tag_item_count_comes_from_a_run_that_has_the_tag():
+    first = make_summary([("1", 0.9, [])])
+    second = make_summary([("1", 0.5, ["coding"])])
+    comparison = compare_runs([("a", first), ("b", second)])
+    markdown = format_markdown(comparison)
+    assert "| coding | 1 | n/a | 0.500 |" in markdown
+
+
+def test_markdown_cells_stay_on_one_line():
+    comparison = compare_runs([("run\none", RUN_A), ("b|c", RUN_B)])
+    markdown = format_markdown(comparison)
+    assert "|  | run one | b\\|c |" in markdown

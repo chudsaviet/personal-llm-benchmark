@@ -124,12 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument("--run", type=Path, metavar="DIR", required=True, help="run directory")
 
-    run = subparsers.add_parser("run", parents=[common], help="answer, judge and report in one go")
-    run.add_argument(
-        "--reanswer-changed",
-        action="store_true",
-        help="answer again the questions whose text changed since they were answered",
-    )
+    subparsers.add_parser("run", parents=[common], help="answer, judge and report in one go")
 
     compare = subparsers.add_parser(
         "compare", help="compare runs over the items they share (reads summary.json)"
@@ -161,9 +156,18 @@ class Setup:
 
 
 def select_questions(
-    questions: Sequence[Question], tag: str | None, limit: int | None
+    questions: Sequence[Question],
+    tag: str | None,
+    limit: int | None,
+    item_ids: Sequence[str] | None = None,
 ) -> list[Question]:
-    """Questions with ``tag`` (if given), in file order, the first ``limit`` (if given)."""
+    """Questions with ``tag`` (if given), in file order, the first ``limit`` (if given).
+
+    ``item_ids`` (a run's manifest) keeps only the items that belong to that run.
+    """
+    if item_ids is not None:
+        wanted = set(item_ids)
+        questions = [q for q in questions if q.id in wanted]
     selected = [q for q in questions if tag is None or tag in q.tags]
     if tag is not None and not selected:
         raise UsageError(f"no question has the tag {tag!r}")
@@ -174,7 +178,17 @@ def select_questions(
     return selected
 
 
-def _load_setup(args: argparse.Namespace) -> Setup:
+def _load_setup(args: argparse.Namespace, run: RunDir | None = None) -> Setup:
+    """Config with overrides and the selected questions.
+
+    With an existing ``run``, only the items listed in its manifest are selected, so
+    a stage on that run covers the same items the run was created with.
+    """
+    item_ids = None
+    if run is not None:
+        manifest_ids = run.read_manifest().get("item_ids")
+        if isinstance(manifest_ids, list):
+            item_ids = manifest_ids
     config = apply_overrides(
         load_config(args.config),
         model=args.model,
@@ -184,14 +198,24 @@ def _load_setup(args: argparse.Namespace) -> Setup:
         tag=args.tag,
         limit=args.limit,
     )
-    questions = select_questions(load_questions(args.questions), config.run.tag, config.run.limit)
+    questions = select_questions(
+        load_questions(args.questions), config.run.tag, config.run.limit, item_ids
+    )
     log.debug("config %s, %d question(s) from %s", args.config, len(questions), args.questions)
     return Setup(config=config, questions=questions)
 
 
-def _model_under_test(config: Config, fallback: str | None) -> str:
-    """The model to answer with: ``--model`` first, then ``fallback`` (a run's manifest)."""
-    name = config.run.model or fallback
+def _model_under_test(config: Config, run_model: str | None) -> str:
+    """The model to answer with: ``--model``, or the model of an existing run.
+
+    ``--model`` must match the model of an existing run, so one run never mixes the
+    answers of two models.
+    """
+    if config.run.model and run_model and config.run.model != run_model:
+        raise UsageError(
+            f"--model {config.run.model!r} does not match the run's model {run_model!r}"
+        )
+    name = config.run.model or run_model
     if name is None:
         raise UsageError("no model under test: pass --model NAME")
     if name not in config.models:
@@ -398,11 +422,12 @@ def _report(run: RunDir, setup: Setup) -> Summary:
 
 
 def _cmd_answer(args: argparse.Namespace) -> int:
-    setup = _load_setup(args)
     if args.run is not None:
         run = _open_run(args.run)
+        setup = _load_setup(args, run)
         model_name = _model_under_test(setup.config, run.read_manifest().get("model"))
     else:
+        setup = _load_setup(args)
         model_name = _model_under_test(setup.config, None)
         run = _create_run(args.config, setup, model_name)
         log.info("new run directory: %s", run.path)
@@ -425,8 +450,8 @@ def _cmd_answer(args: argparse.Namespace) -> int:
 
 
 def _cmd_judge(args: argparse.Namespace) -> int:
-    setup = _load_setup(args)
     run = _open_run(args.run)
+    setup = _load_setup(args, run)
 
     async def body(pool: ClientPool) -> JudgeStats:
         return await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
@@ -439,8 +464,8 @@ def _cmd_judge(args: argparse.Namespace) -> int:
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
-    setup = _load_setup(args)
     run = _open_run(args.run)
+    setup = _load_setup(args, run)
     _report(run, setup)
     print(f"Run directory: {run.path}")
     return EXIT_OK
@@ -458,7 +483,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             questions=setup.questions,
             run=run,
             model_name=model_name,
-            reanswer_changed=args.reanswer_changed,
+            reanswer_changed=False,  # a new run has nothing to answer again
             pool=pool,
         )
         judged = await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
@@ -508,8 +533,10 @@ def _configure_logging(verbose: bool) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command is None:
+        parser.print_help()
         return EXIT_OK
     if args.command == "fill-ids":
         return fill_ids.main([str(p) for p in args.paths])

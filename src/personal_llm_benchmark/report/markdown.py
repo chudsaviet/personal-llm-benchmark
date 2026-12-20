@@ -24,8 +24,13 @@ def _fence(text: str) -> str:
     return f"{marker}text\n{text.rstrip()}\n{marker}"
 
 
+def _inline(text: str) -> str:
+    """Text on one line, so a newline cannot end a heading or a list item early."""
+    return " ".join(text.split())
+
+
 def _cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
+    return _inline(text).replace("|", "\\|")
 
 
 def _group_table(title: str, groups: dict[str, GroupStats]) -> list[str]:
@@ -49,15 +54,15 @@ def _group_table(title: str, groups: dict[str, GroupStats]) -> list[str]:
 
 def _item_section(item: ItemResult, threshold: float) -> list[str]:
     lines = [
-        f"### {item.name}",
+        f"### {_inline(item.name)}",
         "",
         f"- id: `{item.id}`",
         f"- score: {_num(item.score)} (samples: "
         f"{', '.join(_num(s) for s in item.sample_scores)}; spread {_num(item.spread)})",
-        f"- source: {item.source}",
+        f"- source: {_inline(item.source)}",
     ]
     if item.tags:
-        lines.append(f"- tags: {', '.join(item.tags)}")
+        lines.append(f"- tags: {_inline(', '.join(item.tags))}")
     lines.append("")
     if item.context:
         lines += ["**Context**", "", _fence(item.context), ""]
@@ -71,7 +76,7 @@ def _item_section(item: ItemResult, threshold: float) -> list[str]:
 
 def format_markdown(summary: Summary) -> str:
     """The run report as Markdown."""
-    lines: list[str] = [f"# Report: {summary.run.get('name', '?')}", ""]
+    lines: list[str] = [f"# Report: {_inline(str(summary.run.get('name', '?')))}", ""]
     if summary.incomplete:
         lines += [
             f"**INCOMPLETE:** {summary.judged_items} of {summary.total_items} items judged "
@@ -81,7 +86,7 @@ def format_markdown(summary: Summary) -> str:
     lines += [
         "## Overall",
         "",
-        f"- Judge: {summary.judge_label}",
+        f"- Judge: {_inline(summary.judge_label)}",
         f"- Failure threshold: {summary.threshold}",
         f"- Score: {_num(summary.score)}",
         f"- Failure rate: {_pct(summary.failure_rate)}",

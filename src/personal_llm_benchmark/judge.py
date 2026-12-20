@@ -227,7 +227,8 @@ async def run_judgments(
     samples: int | None = None,
     retry: RetryPolicy | None = None,
 ) -> JudgeStats:
-    """Judge every answered question ``samples`` times, skipping samples already ok.
+    """Judge every answered question ``samples`` times, skipping samples already ok
+    for the current answer text.
 
     Verdicts go to ``judgments/<label>/verdicts.jsonl``; ``judge.json`` beside them is
     written once. Only answers whose last record is ``ok`` are judged.
@@ -269,7 +270,12 @@ async def run_judgments(
         candidate_sha256 = sha256_text(candidate)
         for sample in range(total):
             verdict = verdicts.get((question.id, sample))
-            if verdict is not None and verdict.get("status") == "ok":
+            # A verdict for an earlier version of the answer (re-answered since) is stale.
+            if (
+                verdict is not None
+                and verdict.get("status") == "ok"
+                and verdict.get("answer_sha256") == candidate_sha256
+            ):
                 stats.skipped += 1
                 continue
             pending.append(

@@ -149,3 +149,24 @@ def test_run_name_defaults_to_now():
 def test_run_name_rejects_path_separators():
     with pytest.raises(ValueError):
         run_name("org/model")
+
+
+def test_partial_tail_with_cut_multibyte_character_is_skipped(tmp_path):
+    path = tmp_path / "answers.jsonl"
+    whole = '{"id": "b", "text": "чай"}'.encode()
+    # A crash cut the last record in the middle of a two-byte UTF-8 character.
+    path.write_bytes(b'{"id": "a"}\n' + whole[: whole.index("ч".encode()) + 1])
+
+    assert set(read_jsonl_latest(path, "id")) == {"a"}
+
+    append_jsonl(path, {"id": "c", "text": "чай"})
+
+    assert set(read_jsonl_latest(path, "id")) == {"a", "c"}
+
+
+def test_invalid_utf8_in_middle_line_raises_value_error(tmp_path):
+    path = tmp_path / "answers.jsonl"
+    path.write_bytes(b'{"id": "a"}\n{"id": "\xff"}\n{"id": "b"}\n')
+
+    with pytest.raises(ValueError, match="line 2"):
+        read_jsonl_latest(path, "id")
