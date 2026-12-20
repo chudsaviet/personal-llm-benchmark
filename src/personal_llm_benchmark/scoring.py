@@ -95,6 +95,7 @@ class ItemResult:
     spread: float
     tokens: int
     latency_s: float | None
+    truncated: bool = False  # the answer was cut off at max_tokens; its score is divided
 
 
 @dataclass(frozen=True)
@@ -349,6 +350,7 @@ def _judged_item(
         judged.append((float(verdict["score"]), str(verdict.get("reasoning", ""))))
 
     sample_scores = tuple(score for score, _ in judged)
+    truncated = bool(answer.get("truncated"))
     usage = answer.get("usage")
     latency = answer.get("latency_s")
     return ItemResult(
@@ -362,10 +364,11 @@ def _judged_item(
         candidate=candidate,
         reasoning=tuple(reasoning for _, reasoning in judged),
         sample_scores=sample_scores,
-        score=item_score(sample_scores) / (truncated_divisor if answer.get("truncated") else 1.0),
+        score=item_score(sample_scores) / (truncated_divisor if truncated else 1.0),
         spread=spread(sample_scores),
         tokens=_tokens(usage if isinstance(usage, Mapping) else None),
         latency_s=float(latency) if isinstance(latency, int | float) else None,
+        truncated=truncated,
     )
 
 

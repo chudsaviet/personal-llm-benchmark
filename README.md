@@ -91,7 +91,8 @@ Completions API, so the benchmark talks to it directly.
    This answers every question, judges each answer, and writes the report to
    a new directory under `personal/runs/`. The terminal summary shows the score
    and failure rate. `report.md` and `report.html` in that directory have the
-   details.
+   details. `items.csv` (one row per question) and `groups.csv` (one row per
+   tag and per source) hold the numbers for spreadsheets and graphs.
 
 4. Compare runs over the questions they share:
 

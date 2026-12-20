@@ -38,7 +38,7 @@ personal/questions/*.yaml
    └──────────┘
         │
         ▼
-   ┌──────────┐                       terminal, report.md, report.html, summary.json
+   ┌──────────┐                       terminal, report.md, report.html, summary.json, CSVs
    │  report  │ ───────────────────▶
    └──────────┘
 ```
@@ -65,6 +65,7 @@ src/personal_llm_benchmark/
     terminal.py     console summary
     markdown.py     report.md
     html.py         self-contained report.html
+    csv_export.py   items.csv and groups.csv
     compare.py      several runs side by side
   prompts/
     judge.md        judge instructions (user message), versioned with the code
@@ -270,6 +271,16 @@ Outputs:
   show the full texts.
 - **`summary.json`:** the numbers in machine-readable form, used by
   `compare`.
+- **`items.csv`:** one row per judged item (run, model, id, name, source, tags,
+  score, sample scores, spread, tokens, latency, and `truncated`: `true`
+  when the answer hit the token limit), for spreadsheets and plotting. Tags
+  and sample scores are joined with `;`; an unknown latency is an empty
+  cell. Like `summary.json`, it holds no question or answer text.
+- **`groups.csv`:** one row for the whole run (`kind` = `all`, left out
+  when nothing is judged), then one per tag (`kind` = `tag`) and per source
+  (`kind` = `source`), with item count, score, failure rate, tokens and mean
+  latency. Every row of both files carries the run and model names, so the
+  CSVs of several runs can be concatenated.
 
 ### run
 
@@ -307,6 +318,8 @@ personal/runs/2026-12-19T201500-qwen-local/
       judge.json               judge config snapshot, prompt hash, latest samples
       verdicts.jsonl
   summary.json
+  items.csv
+  groups.csv
   report.md
   report.html
 ```

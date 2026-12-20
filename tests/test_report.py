@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import shutil
 import subprocess
@@ -7,7 +9,9 @@ import pytest
 
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.report import (
+    format_groups_csv,
     format_html,
+    format_items_csv,
     format_markdown,
     format_terminal,
     write_reports,
@@ -70,7 +74,7 @@ def _summary(*, judged_second=True):
         verdicts[(UUIDS[1], 0)] = _verdict(UUIDS[1], 0, 0.1, f"Made-up reasoning {HOSTILE}")
         verdicts[(UUIDS[1], 1)] = _verdict(UUIDS[1], 1, 0.1, "Made-up reasoning two again")
     return build_summary(
-        run={"name": "2026-12-19T201500-model"},
+        run={"name": "2026-12-19T201500-model", "model": "made-up-model"},
         judge_label=JUDGE,
         threshold=0.3,
         questions=questions,
@@ -171,7 +175,7 @@ def test_html_shows_incomplete_banner_and_table_rows():
     assert "Made-up reference one" in page
 
 
-def test_write_reports_writes_three_files(tmp_path):
+def test_write_reports_writes_all_files(tmp_path):
     run = RunDir.create(tmp_path / "runs", "2026-12-19T201500-model", {"model": "m"})
     questions = _questions()
     append_jsonl(
@@ -193,6 +197,95 @@ def test_write_reports_writes_three_files(tmp_path):
     assert (run.path / "report.html").read_text(encoding="utf-8") == format_html(summary)
     assert '"incomplete": true' in (run.path / "summary.json").read_text(encoding="utf-8")
     assert "Made-up question one" not in (run.path / "summary.json").read_text(encoding="utf-8")
+    assert (run.path / "items.csv").read_text(encoding="utf-8") == format_items_csv(summary)
+    assert (run.path / "groups.csv").read_text(encoding="utf-8") == format_groups_csv(summary)
+
+
+def _csv_rows(text):
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def test_items_csv_has_one_row_per_judged_item_and_no_texts():
+    text = format_items_csv(_summary())
+    rows = _csv_rows(text)
+    assert [row["id"] for row in rows] == UUIDS
+    assert rows[0]["run"] == "2026-12-19T201500-model"
+    assert rows[0]["model"] == "made-up-model"
+    assert rows[0]["name"] == "Made-up good item"
+    assert rows[0]["tags"] == "coding"
+    assert float(rows[0]["score"]) == pytest.approx(0.8)
+    assert rows[0]["sample_scores"] == "0.9;0.7"
+    assert int(rows[0]["tokens"]) == 150
+    assert float(rows[0]["latency_s"]) == 3.25
+    assert [row["truncated"] for row in rows] == ["false", "false"]
+    assert "Made-up question" not in text and "Made-up candidate" not in text
+    assert "Made-up reasoning" not in text
+
+
+def test_items_csv_quotes_names_blanks_unknown_latency_and_flags_truncation():
+    questions = _questions()
+    questions[0] = Question(
+        id=UUIDS[0],
+        name='Made-up, "quoted"\nname',
+        question="Made-up question one",
+        answer="Made-up reference one",
+        tags=("coding", "work"),
+        source="example-app",
+        file=Path("personal/questions/example-app.yaml"),
+    )
+    summary = build_summary(
+        run={"name": "r"},
+        judge_label=JUDGE,
+        threshold=0.3,
+        questions=questions,
+        answers={UUIDS[0]: {"status": "ok", "answer": "Made-up candidate one", "truncated": True}},
+        verdicts={(UUIDS[0], 0): _verdict(UUIDS[0], 0, 0.5, "Made-up reasoning")},
+        samples=1,
+    )
+    rows = _csv_rows(format_items_csv(summary))
+    assert len(rows) == 1
+    assert rows[0]["name"] == 'Made-up, "quoted"\nname'
+    assert rows[0]["tags"] == "coding;work"
+    assert rows[0]["latency_s"] == ""
+    assert rows[0]["model"] == ""  # not in the run info
+    assert rows[0]["truncated"] == "true"
+    assert float(rows[0]["score"]) == 0.25  # 0.5 divided by the default divisor of 2
+
+
+def test_groups_csv_has_overall_tag_and_source_rows():
+    rows = _csv_rows(format_groups_csv(_summary()))
+    assert rows[0]["kind"] == "all"
+    assert {row["model"] for row in rows} == {"made-up-model"}
+    keyed = {(row["kind"], row["name"]): row for row in rows}
+    assert set(keyed) == {
+        ("all", ""),
+        ("tag", "coding"),
+        ("tag", "cooking"),
+        ("source", "example-app"),
+    }
+    overall = keyed[("all", "")]
+    assert int(overall["item_count"]) == 2
+    assert float(overall["score"]) == pytest.approx(0.45)
+    assert float(overall["failure_rate"]) == 0.5
+    source = keyed[("source", "example-app")]
+    assert int(source["item_count"]) == 2
+    assert float(source["score"]) == pytest.approx(0.45)
+    assert float(source["failure_rate"]) == 0.5
+    assert int(source["total_tokens"]) == 165
+
+
+def test_csvs_have_only_headers_when_nothing_is_judged():
+    summary = build_summary(
+        run={"name": "r"},
+        judge_label=JUDGE,
+        threshold=0.3,
+        questions=_questions(),
+        answers={},
+        verdicts={},
+        samples=1,
+    )
+    assert format_items_csv(summary).count("\n") == 1
+    assert format_groups_csv(summary).count("\n") == 1
 
 
 def test_markdown_keeps_names_with_newlines_on_one_line():
