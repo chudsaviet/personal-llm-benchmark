@@ -33,9 +33,12 @@ See [DESCRIPTION.md](DESCRIPTION.md) for the full design.
 
 ## Bring your own questions
 
-No questions are included. Your questions and answers go in the `personal/`
-directory, which git ignores. Keep it that way: never commit personal data,
-model outputs, judge verdicts or logs to this repository, or to a fork of it.
+No questions are included. Your questions and answers go in YAML files in
+the `personal/` directory, which git ignores. Keep it that way: never commit
+personal data, model outputs, judge verdicts or logs to this repository, or
+to a fork of it.
+
+[FORMAT.md](FORMAT.md) describes the file format, with an example.
 
 ## Requirements
 

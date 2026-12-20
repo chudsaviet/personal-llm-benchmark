@@ -8,7 +8,7 @@ questions taken from your own conversations in LLM apps, not a public dataset.
 - **Language:** Python 3 (latest stable release).
 - **Input data:** questions extracted from your LLM app histories, each paired
   with the answer that was given there. The answer is the reference for that
-  question.
+  question. The file format is described in [FORMAT.md](FORMAT.md).
 - **Models under test:**
   - A local model served by **llama.cpp** through its OpenAI-compatible API.
   - Hosted models, called through their providers' APIs.
