@@ -270,14 +270,8 @@ class _Mode:
             self.eta.finish_call("judge", ok)
             outcome += f"; {self.eta.describe()}"
         shown = self.position if self.position is not None else (self.done, self.total)
-        log.info(
-            "judge [%d/%d] %s (%s) sample %d: %s",
-            *shown,
-            question.id,
-            question.name,
-            sample,
-            outcome,
-        )
+        log.info("judge [%d/%d] %s sample %d: %s", *shown, question.id, sample, outcome)
+        log.debug("judge [%d/%d] %s name: %s", *shown, question.id, question.name)
 
 
 def _now() -> str:

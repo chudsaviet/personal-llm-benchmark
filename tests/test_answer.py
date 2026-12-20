@@ -270,8 +270,7 @@ async def test_logs_progress_and_shows_text_only_at_debug(run, caplog):
         )
     info = caplog.text
     assert "answer [1/2]" in info and "answer [2/2]" in info
-    assert "Item a" in info
-    assert "about tea" not in info and "Secret answer" not in info
+    assert "Item a" not in info and "about tea" not in info and "Secret answer" not in info
 
     caplog.clear()
     with caplog.at_level("DEBUG", logger="personal_llm_benchmark"):
@@ -283,7 +282,8 @@ async def test_logs_progress_and_shows_text_only_at_debug(run, caplog):
             client=client,
         )
     await client.aclose()
-    assert "Made-up question c about tea?" in caplog.text
+    assert "Made-up question c about tea?" not in caplog.text  # question text is never logged
+    assert "Item c" in caplog.text
     assert "Secret answer" in caplog.text
 
 

@@ -333,8 +333,9 @@ Running a stage again on the same run directory continues where it stopped:
 
 - Every file the program writes goes under `personal/`, which git ignores.
 - Nothing is sent anywhere except the configured endpoints.
-- Logs go to stderr and contain item ids and names, never question or
-  answer text, unless `--verbose` is given.
+- Logs go to stderr and contain item ids, never names or question text. Names
+  appear only at DEBUG, and answer and reasoning text only at DEBUG too, so they
+  show only with `--verbose`.
 - The HTML report loads nothing from the network.
 - Tests use made-up data only.
 

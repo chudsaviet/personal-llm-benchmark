@@ -450,21 +450,17 @@ def _print_judge(label: str, stats: JudgeStats) -> None:
 
 
 def _log_failures(run: RunDir, label: str, questions: Sequence[Question]) -> None:
-    """Log the ids and names of items whose last record is an error. Never their text."""
+    """Log the ids of items whose last record is an error; names only at DEBUG. Never their text."""
     names = {q.id: q.name for q in questions}
     for key, record in read_jsonl_latest(run.answers_path, "id").items():
         if record.get("status") == "error":
-            log.warning("answer failed for item %s (%s)", key, names.get(key, "?"))
+            log.warning("answer failed for item %s", key)
+            log.debug("item %s name: %s", key, names.get(key, "?"))
     for key, record in read_jsonl_latest(run.judgments_path(label), ("id", "sample")).items():
         if record.get("status") == "error":
             item_id, sample = key
-            log.warning(
-                "judge %s failed for item %s (%s), sample %d",
-                label,
-                item_id,
-                names.get(item_id, "?"),
-                sample,
-            )
+            log.warning("judge %s failed for item %s, sample %d", label, item_id, sample)
+            log.debug("item %s name: %s", item_id, names.get(item_id, "?"))
 
 
 def _expected_samples(run: RunDir, config: Config, override: int | None) -> int:
@@ -753,7 +749,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
 
 
 def _configure_logging(verbose: bool) -> None:
-    """Log to the current stderr. Item ids and names only, unless verbose."""
+    """Log to the current stderr. Item ids at INFO; names and text only at DEBUG (--verbose)."""
     logger = logging.getLogger("personal_llm_benchmark")
     logger.handlers.clear()
     handler = logging.StreamHandler(sys.stderr)

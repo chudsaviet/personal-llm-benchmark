@@ -131,7 +131,7 @@ async def run_answers(
     if total and position is not None:
         # A caller that runs one question at a time: say where this one is in the run.
         index, count = position
-        # Question names are kept out of INFO; they show only at DEBUG.
+        # Names are logged only at DEBUG.
         names = ", ".join(f"{q.id} ({q.name})" for q, _ in pending)
         log.debug("[%d/%d]: Asking %s", index, count, names)
     elif total:
@@ -144,7 +144,8 @@ async def run_answers(
             eta.finish_call("answer", ok)
             outcome += f"; {eta.describe()}"
         shown = position if position is not None else (done, total)
-        log.info("answer [%d/%d] %s (%s): %s", *shown, question.id, question.name, outcome)
+        log.info("answer [%d/%d] %s: %s", *shown, question.id, outcome)
+        log.debug("answer [%d/%d] %s name: %s", *shown, question.id, question.name)
 
     semaphore = asyncio.Semaphore(parallelism)
 
@@ -153,10 +154,9 @@ async def run_answers(
             await _answer_one(question, current_hash)
 
     async def _answer_one(question: Question, current_hash: str) -> None:
-        # Question text only at DEBUG (--verbose): see ARCHITECTURE.md, Privacy.
-        log.debug(
-            "asking %s (%s):\n%s", question.id, question.name, indent(build_user_text(question))
-        )
+        # Names only at DEBUG (--verbose). Question text is never logged
+        # (ARCHITECTURE.md, Privacy).
+        log.debug("asking %s (%s)", question.id, question.name)
         try:
             result: ChatResult = await client.chat(
                 model=model.model,
