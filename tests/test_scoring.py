@@ -1,0 +1,243 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from personal_llm_benchmark.questions import Question
+from personal_llm_benchmark.scoring import (
+    build_summary,
+    coverage,
+    failure_rate,
+    item_score,
+    overall_score,
+    spread,
+    summarize,
+)
+from personal_llm_benchmark.store import RunDir, append_jsonl, sha256_text
+
+JUDGE = "judge-a"
+UUIDS = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+    "44444444-4444-4444-8444-444444444444",
+]
+QUESTION_TEXT = "Made-up question text about lemons"
+ANSWER_TEXT = "Made-up reference answer about citrus"
+CANDIDATE_TEXT = "Made-up candidate answer about limes"
+
+
+def question(index, tags=(), source="example-app", name=None):
+    return Question(
+        source=source,
+        file=Path("personal/questions/example-app.yaml"),
+        id=UUIDS[index],
+        name=name or f"item {index}",
+        question=QUESTION_TEXT,
+        answer=ANSWER_TEXT,
+        context="Made-up context",
+        tags=tuple(tags),
+    )
+
+
+def test_item_score_is_mean_of_samples():
+    assert item_score([0.2, 0.4, 0.9]) == pytest.approx(0.5)
+    assert item_score([0.7]) == 0.7
+    with pytest.raises(ValueError):
+        item_score([])
+
+
+def test_overall_score_is_mean_of_items():
+    assert overall_score([0.2, 0.6, 0.7]) == pytest.approx(0.5)
+    with pytest.raises(ValueError):
+        overall_score([])
+
+
+def test_failure_rate_counts_strictly_below_threshold():
+    scores = [0.29, 0.3, 0.31, 0.9]
+    assert failure_rate(scores, 0.3) == pytest.approx(0.25)  # 0.3 itself is not a failure
+    assert failure_rate([0.5, 0.6], 0.3) == 0.0
+
+
+def test_spread_is_max_minus_min():
+    assert spread([0.2, 0.9, 0.5]) == pytest.approx(0.7)
+    assert spread([0.4]) == 0.0
+
+
+def test_coverage_is_judged_over_total():
+    assert coverage(3, 4) == pytest.approx(0.75)
+    assert coverage(0, 0) == 1.0
+
+
+def test_build_summary_per_tag_and_per_source_breakdown():
+    questions = [
+        question(0, tags=("coding",), source="app-a", name="a"),
+        question(1, tags=("coding", "python"), source="app-a", name="b"),
+        question(2, tags=("cooking",), source="app-b", name="c"),
+    ]
+    answers = {
+        q.id: {
+            "status": "ok",
+            "answer": CANDIDATE_TEXT,
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            "latency_s": 2.0,
+        }
+        for q in questions
+    }
+    verdicts = {
+        (questions[0].id, 0): _verdict(questions[0].id, 0, 0.8),
+        (questions[1].id, 0): _verdict(questions[1].id, 0, 0.2),
+        (questions[2].id, 0): _verdict(questions[2].id, 0, 0.5),
+    }
+    summary = _build(questions, answers, verdicts)
+
+    coding = summary.by_tag["coding"]
+    assert coding.item_count == 2
+    assert coding.score == pytest.approx(0.5)
+    assert coding.failure_rate == pytest.approx(0.5)
+    assert coding.total_tokens == 30
+    assert coding.mean_latency_s == pytest.approx(2.0)
+    assert summary.by_tag["python"].item_count == 1
+    assert summary.by_tag["cooking"].score == pytest.approx(0.5)
+    assert summary.by_source["app-a"].item_count == 2
+    assert summary.by_source["app-b"].item_count == 1
+    assert summary.score == pytest.approx((0.8 + 0.2 + 0.5) / 3)
+
+
+def test_item_result_carries_samples_spread_and_texts():
+    q = question(0, tags=("coding",))
+    answers = {q.id: {"status": "ok", "answer": CANDIDATE_TEXT, "usage": {}, "latency_s": None}}
+    verdicts = {
+        (q.id, 0): _verdict(q.id, 0, 0.4, reasoning="first"),
+        (q.id, 1): _verdict(q.id, 1, 0.8, reasoning="second"),
+    }
+    summary = _build([q], answers, verdicts)
+    (item,) = summary.items
+    assert item.sample_scores == (0.4, 0.8)
+    assert item.score == pytest.approx(0.6)
+    assert item.spread == pytest.approx(0.4)
+    assert item.reasoning == ("first", "second")
+    assert item.reference == ANSWER_TEXT
+    assert item.candidate == CANDIDATE_TEXT
+    assert item.latency_s is None
+
+
+def test_unjudged_items_are_excluded_and_reported():
+    judged, no_verdict, no_answer, error_answer = (question(i) for i in range(4))
+    questions = [judged, no_verdict, no_answer, error_answer]
+    answers = {
+        judged.id: _answer(),
+        no_verdict.id: _answer(),
+        error_answer.id: {"status": "error", "error": "boom"},
+    }
+    verdicts = {(judged.id, 0): _verdict(judged.id, 0, 0.6)}
+    summary = _build(questions, answers, verdicts)
+
+    assert [item.id for item in summary.items] == [judged.id]
+    assert summary.score == pytest.approx(0.6)
+    assert summary.judged_items == 1
+    assert summary.total_items == 4
+    assert summary.incomplete is True
+    assert summary.coverage == pytest.approx(0.25)
+    assert set(summary.unjudged_ids) == {no_verdict.id, no_answer.id, error_answer.id}
+
+
+def test_complete_run_is_not_incomplete_and_empty_run_has_no_score():
+    q = question(0)
+    complete = _build([q], {q.id: _answer()}, {(q.id, 0): _verdict(q.id, 0, 0.9)})
+    assert complete.incomplete is False
+    assert complete.coverage == 1.0
+
+    empty = _build([q], {}, {})
+    assert empty.score is None
+    assert empty.failure_rate is None
+    assert empty.items == ()
+    assert empty.incomplete is True
+
+
+def test_error_and_stale_verdicts_are_not_used():
+    q = question(0)
+    answers = {q.id: _answer()}
+    verdicts = {
+        (q.id, 0): _verdict(q.id, 0, 0.9),
+        (q.id, 1): {**_verdict(q.id, 1, 0.1), "answer_sha256": sha256_text("old answer")},
+        (q.id, 2): {"id": q.id, "sample": 2, "status": "error", "error": "x"},
+    }
+    summary = _build([q], answers, verdicts)
+    assert summary.items[0].sample_scores == (0.9,)
+
+
+def test_summarize_reads_last_record_wins(tmp_path):
+    q1, q2 = question(0), question(1)
+    run = RunDir.create(tmp_path / "runs", "2026-12-19T201500-model", {"model": "m"})
+    append_jsonl(run.answers_path, {"id": q1.id, "status": "error", "error": "x"})
+    append_jsonl(run.answers_path, {"id": q1.id, **_answer()})
+    append_jsonl(run.answers_path, {"id": q2.id, **_answer()})
+    verdicts_path = run.judgments_path(JUDGE)
+    append_jsonl(verdicts_path, _verdict(q1.id, 0, 0.1))
+    append_jsonl(verdicts_path, _verdict(q1.id, 0, 0.7))
+    append_jsonl(verdicts_path, {"id": q2.id, "sample": 0, "status": "error", "error": "y"})
+
+    summary = summarize(run, [q1, q2], JUDGE, 0.3)
+    assert [item.id for item in summary.items] == [q1.id]
+    assert summary.items[0].score == pytest.approx(0.7)
+    assert summary.incomplete is True
+    assert summary.run["name"] == "2026-12-19T201500-model"
+    assert summary.run["model"] == "m"
+
+
+def test_summary_json_has_numbers_and_ids_but_no_question_or_answer_text():
+    q = question(0, tags=("coding",), name="Visible name")
+    summary = _build(
+        [q],
+        {q.id: _answer()},
+        {(q.id, 0): _verdict(q.id, 0, 0.5, reasoning="Made-up reasoning text")},
+    )
+    text = json.dumps(summary.to_dict())
+    assert q.id in text
+    assert "Visible name" in text
+    for secret in (
+        QUESTION_TEXT,
+        ANSWER_TEXT,
+        CANDIDATE_TEXT,
+        "Made-up context",
+        "Made-up reasoning text",
+    ):
+        assert secret not in text
+    data = summary.to_dict()
+    assert data["items"][0]["score"] == pytest.approx(0.5)
+    assert data["coverage"] == 1.0
+    assert data["incomplete"] is False
+
+
+def _answer():
+    return {
+        "status": "ok",
+        "answer": CANDIDATE_TEXT,
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+        "latency_s": 1.5,
+    }
+
+
+def _verdict(item_id, sample, score, reasoning="judge reasoning"):
+    return {
+        "id": item_id,
+        "sample": sample,
+        "answer_sha256": sha256_text(CANDIDATE_TEXT),
+        "status": "ok",
+        "score": score,
+        "reasoning": reasoning,
+        "usage": {},
+        "finished_at": "2026-12-19T20:15:03Z",
+    }
+
+
+def _build(questions, answers, verdicts, threshold=0.3):
+    return build_summary(
+        run={"name": "run"},
+        judge_label=JUDGE,
+        threshold=threshold,
+        questions=questions,
+        answers=answers,
+        verdicts=verdicts,
+    )
