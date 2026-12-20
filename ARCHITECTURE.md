@@ -110,7 +110,7 @@ models:
 
 judge:
   model: big-hosted            # any entry from `models`
-  samples: 3
+  samples: 1                   # default 1; set higher to average several judgments
   params: {temperature: 1.0}   # > 0, so samples can differ
 
 scoring:

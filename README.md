@@ -78,7 +78,7 @@ Completions API, so the benchmark talks to it directly.
        params: {max_tokens: 4096}
    judge:
      model: big-hosted
-     samples: 3
+     samples: 1
      params: {temperature: 1.0}
    ```
 
