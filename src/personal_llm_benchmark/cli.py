@@ -17,7 +17,6 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +27,12 @@ from personal_llm_benchmark.answer import (
     ask_order,
     run_answers,
 )
-from personal_llm_benchmark.client import ChatClient, RetryPolicy
+from personal_llm_benchmark.client import (
+    ChatClient,
+    ClientError,
+    NoServedModelError,
+    RetryPolicy,
+)
 from personal_llm_benchmark.compare import (
     CompareError,
     compare_runs,
@@ -51,6 +55,7 @@ from personal_llm_benchmark.config import (
 )
 from personal_llm_benchmark.eta import Eta, load_timings, save_timings, timings_key
 from personal_llm_benchmark.judge import (
+    ChangedJudgeError,
     JudgeStats,
     load_judge_prompt,
     load_judge_system_prompt,
@@ -65,9 +70,11 @@ from personal_llm_benchmark.questions import (
 from personal_llm_benchmark.report import format_terminal as format_summary
 from personal_llm_benchmark.report import write_reports
 from personal_llm_benchmark.scoring import Summary, build_summary, run_info, summarize
+from personal_llm_benchmark.served import ServedModel
 from personal_llm_benchmark.store import (
     LatestRecords,
     RunDir,
+    now_iso,
     read_json,
     read_jsonl_latest,
     run_name,
@@ -101,7 +108,13 @@ def _common_options() -> argparse.ArgumentParser:
     common.add_argument("--model", metavar="NAME", help="model under test (a name in models)")
     common.add_argument("--judge", metavar="NAME", help="judge model (a name in models)")
     common.add_argument(
-        "--samples", type=int, metavar="N", help="judge verdicts per answer (default: 1)"
+        "--samples",
+        type=int,
+        metavar="N",
+        help=(
+            "judge verdicts per answer, averaged (default: judge.samples, 3 if unset; "
+            "report: the count the run was last judged with)"
+        ),
     )
     common.add_argument(
         "--concurrency", type=int, metavar="N", help="in-flight requests per endpoint"
@@ -296,17 +309,76 @@ def _question_file_hashes(questions: Sequence[Question]) -> dict[str, str]:
     return hashes
 
 
-def _now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+async def _ask_served_model(config: Config, model_name: str) -> ServedModel | None:
+    """The model and quantization the llama.cpp server behind ``model_name`` has loaded.
+    None when the endpoint does not say: logged as a warning when it could not be
+    asked, as information when it answered and is not llama.cpp."""
+    model = config.models[model_name]
+    client = make_client(config.endpoints[model.endpoint], config.retry)
+    try:
+        served = await client.served_model(model.model)
+    except NoServedModelError as e:
+        log.info("served model of %s unknown (%s)", model_name, e)
+        return None
+    except ClientError as e:
+        log.warning("served model of %s unknown (%s)", model_name, e)
+        return None
+    finally:
+        await client.aclose()
+    log.info(
+        "%s serves %s, quantization %s", model_name, served.name, served.quantization or "unknown"
+    )
+    return served
+
+
+def _check_served_model(config: Config, model_name: str, manifest: dict[str, Any]) -> None:
+    """Refuse when the server now serves another model or quantization than the one the
+    run was started with, as the run would then mix the answers of two models. The
+    file's path may change. A run or server that reports no model is not checked."""
+    recorded = _recorded_served_model(manifest)
+    if recorded is None:
+        return
+    served = asyncio.run(_ask_served_model(config, model_name))
+    if served is None:
+        return
+    if (served.name, served.quantization) != (recorded.name, recorded.quantization):
+        raise UsageError(
+            f"the run was started with {_describe(recorded)}, but {model_name} now serves "
+            f"{_describe(served)}: load that model again, or start a new run"
+        )
+
+
+def _describe(served: ServedModel) -> str:
+    return f"{served.name} {served.quantization}" if served.quantization else served.name
+
+
+def _recorded_served_model(manifest: dict[str, Any]) -> ServedModel | None:
+    """The served model in a run's manifest, or None when it was not recorded."""
+    recorded = manifest.get("served_model")
+    if not isinstance(recorded, dict) or not isinstance(recorded.get("id"), str):
+        return None
+    ftype = recorded.get("ftype")
+    return ServedModel(id=recorded["id"], ftype=ftype if isinstance(ftype, str) else None)
+
+
+def _speed_name(model_name: str, manifest: dict[str, Any]) -> str:
+    """The name the answer stage's speed is saved under in timings.json:
+    ``<config name>@<served model>_<quantization>`` when the run knows the served
+    model, as one config name may serve models of very different speeds."""
+    served = _recorded_served_model(manifest)
+    return f"{model_name}@{served.label}" if served else model_name
 
 
 def _create_run(config_path: Path, setup: Setup, model_name: str) -> RunDir:
-    """Create ``<config dir>/runs/<timestamp>-<model>`` with its run.json manifest."""
+    """Create ``<config dir>/runs/<timestamp>_<served model>_<quantization>`` with its
+    run.json manifest. Without a served model, the config's model name stands in."""
     config = setup.config
+    served = asyncio.run(_ask_served_model(config, model_name))
     manifest = {
         "program_version": __version__,
-        "started_at": _now(),
+        "started_at": now_iso(),
         "model": model_name,
+        "served_model": served.manifest() if served else None,
         "judge": config.judge.model,
         "config": config_snapshot(config),
         "selection": {"tag": config.run.tag, "limit": config.run.limit},
@@ -314,7 +386,7 @@ def _create_run(config_path: Path, setup: Setup, model_name: str) -> RunDir:
         "item_ids": [q.id for q in setup.questions],
     }
     root = Path(config_path).parent / RUNS_DIR_NAME
-    return RunDir.create(root, run_name(model_name), manifest)
+    return RunDir.create(root, run_name(served.label if served else model_name), manifest)
 
 
 def _open_run(path: Path) -> RunDir:
@@ -498,31 +570,39 @@ def _plan_eta(
     *,
     judging: bool,
     per_question: bool = False,
+    speed_name: str | None = None,
 ) -> Eta:
     """An estimator for the stages a command runs, with speeds from earlier runs
     (``timings.json`` beside the config).
 
     Before the stages start, the call counts are rough: every selected question
     answered, and judged ``samples`` times. Each stage sets its exact count as it starts.
+    ``speed_name`` is the answer stage's name in timings.json (``_speed_name``).
     """
     timings = load_timings(Path(config_path).parent)
     config = setup.config
     count = len(setup.questions)
     eta = Eta()
 
-    def add(stage: str, name: str, calls: int, parallelism: int) -> None:
+    def add(stage: str, name: str, calls: int, parallelism: int, saved_as: str) -> None:
         endpoint_concurrency = config.endpoints[config.models[name].endpoint].concurrency
         eta.add_stage(
             stage,
-            name,
+            saved_as,
             calls,
-            prior_s=timings.get(timings_key(stage, name)),
+            prior_s=timings.get(timings_key(stage, saved_as)),
             concurrency=min(endpoint_concurrency, parallelism),
         )
 
     if model_name is not None:
         # Questions one at a time: one answer in flight at once.
-        add("answer", model_name, count, 1 if per_question else config.parallelism.model)
+        add(
+            "answer",
+            model_name,
+            count,
+            1 if per_question else config.parallelism.model,
+            speed_name or model_name,
+        )
     if judging:
         # Question by question, only one question's samples are in flight.
         add(
@@ -530,6 +610,7 @@ def _plan_eta(
             config.judge.model,
             count * config.judge.samples,
             config.judge.samples if per_question else config.parallelism.judge,
+            config.judge.model,
         )
     return eta
 
@@ -541,14 +622,22 @@ def _cmd_answer(args: argparse.Namespace) -> int:
     if args.run is not None:
         run = _open_run(args.run)
         setup = _load_setup(args, run)
-        model_name = _model_under_test(setup.config, run.read_manifest().get("model"))
+        manifest = run.read_manifest()
+        model_name = _model_under_test(setup.config, manifest.get("model"))
+        _check_served_model(setup.config, model_name, manifest)
     else:
         setup = _load_setup(args)
         model_name = _model_under_test(setup.config, None)
         run = _create_run(args.config, setup, model_name)
         log.info("new run directory: %s", run.path)
 
-    eta = _plan_eta(args.config, setup, model_name, judging=False)
+    eta = _plan_eta(
+        args.config,
+        setup,
+        model_name,
+        judging=False,
+        speed_name=_speed_name(model_name, run.read_manifest()),
+    )
 
     async def body(pool: ClientPool) -> AnswerStats:
         return await _answer(
@@ -651,7 +740,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     config = setup.config
     ordered = ask_order(setup.questions)
     samples = _expected_samples(run, config, None)
-    eta = _plan_eta(args.config, setup, model_name, judging=True, per_question=True)
+    eta = _plan_eta(
+        args.config,
+        setup,
+        model_name,
+        judging=True,
+        per_question=True,
+        speed_name=_speed_name(model_name, run.read_manifest()),
+    )
     eta.begin_run("answer")
     eta.begin_run("judge")
     # Each question reads only the records appended since the last one, not the whole run.
@@ -777,7 +873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (UsageError, ConfigError, QuestionError) as e:
         log.error("%s", e)
         return EXIT_USAGE_ERROR
-    except (ChangedQuestionError, CompareError, OSError, ValueError) as e:
+    except (ChangedJudgeError, ChangedQuestionError, CompareError, OSError, ValueError) as e:
         log.error("%s", e)
         return EXIT_STAGE_ERROR
 

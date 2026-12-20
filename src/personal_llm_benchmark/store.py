@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +43,21 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def now_iso() -> str:
+    """The current local time as ISO 8601 with its UTC offset, e.g.
+    ``2026-12-19T21:15:03+01:00``."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def run_name(model_name: str, now: datetime | None = None) -> str:
-    """Name of a new run directory: ``<UTC timestamp YYYY-MM-DDTHHMMSS>-<model name>``."""
+    """Name of a new run directory: ``<local timestamp YYYY-MM-DDTHHMMSS±HHMM>_<model name>``.
+
+    The timestamp has a fixed length, so the name splits at its first ``_`` even when
+    the offset is negative or the model name holds ``-`` or ``_``."""
     if not model_name or "/" in model_name or "\\" in model_name or model_name in (".", ".."):
         raise ValueError(f"unusable model name for a run directory: {model_name!r}")
-    moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
-    return f"{moment.strftime('%Y-%m-%dT%H%M%S')}-{model_name}"
+    moment = (datetime.now() if now is None else now).astimezone()
+    return f"{moment.strftime('%Y-%m-%dT%H%M%S%z')}_{model_name}"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary
+from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary, model_line
 
 LOWEST_ITEMS = 10
 
@@ -50,6 +50,7 @@ def format_terminal(summary: Summary) -> str:
     """The run summary as plain text for a terminal."""
     lines: list[str] = []
     lines.append(f"Run: {summary.run.get('name', '?')}")
+    lines.append(f"Model: {model_line(summary.run)}")
     lines.append(f"Judge: {summary.judge_label}    Failure threshold: {summary.threshold}")
     if summary.incomplete:
         lines.append(

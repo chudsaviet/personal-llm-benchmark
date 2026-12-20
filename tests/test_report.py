@@ -74,7 +74,7 @@ def _summary(*, judged_second=True):
         verdicts[(UUIDS[1], 0)] = _verdict(UUIDS[1], 0, 0.1, f"Made-up reasoning {HOSTILE}")
         verdicts[(UUIDS[1], 1)] = _verdict(UUIDS[1], 1, 0.1, "Made-up reasoning two again")
     return build_summary(
-        run={"name": "2026-12-19T201500-model", "model": "made-up-model"},
+        run={"name": "2026-12-19T211500+0100_model", "model": "made-up-model"},
         judge_label=JUDGE,
         threshold=0.3,
         questions=questions,
@@ -95,13 +95,13 @@ def _verdict(item_id, sample, score, reasoning):
         "score": score,
         "reasoning": reasoning,
         "usage": {},
-        "finished_at": "2026-12-19T20:15:03Z",
+        "finished_at": "2026-12-19T21:15:03+01:00",
     }
 
 
 def test_terminal_shows_numbers_breakdowns_and_lowest_items():
     text = format_terminal(_summary())
-    assert "Run: 2026-12-19T201500-model" in text
+    assert "Run: 2026-12-19T211500+0100_model" in text
     assert "Score:        0.450" in text  # mean of 0.8 and 0.1
     assert "Failure rate: 50.0%" in text
     assert "coding" in text and "cooking" in text
@@ -119,7 +119,7 @@ def test_terminal_marks_incomplete_runs():
 
 def test_markdown_lists_low_items_with_texts_and_escapes_nothing_fancy():
     text = format_markdown(_summary())
-    assert "# Report: 2026-12-19T201500-model" in text
+    assert "# Report: 2026-12-19T211500+0100_model" in text
     assert "Score: 0.450" in text
     assert "Failure rate: 50.0%" in text
     assert "## Items below the threshold (1)" in text
@@ -176,7 +176,7 @@ def test_html_shows_incomplete_banner_and_table_rows():
 
 
 def test_write_reports_writes_all_files(tmp_path):
-    run = RunDir.create(tmp_path / "runs", "2026-12-19T201500-model", {"model": "m"})
+    run = RunDir.create(tmp_path / "runs", "2026-12-19T211500+0100_model", {"model": "m"})
     questions = _questions()
     append_jsonl(
         run.answers_path,
@@ -209,7 +209,7 @@ def test_items_csv_has_one_row_per_judged_item_and_no_texts():
     text = format_items_csv(_summary())
     rows = _csv_rows(text)
     assert [row["id"] for row in rows] == UUIDS
-    assert rows[0]["run"] == "2026-12-19T201500-model"
+    assert rows[0]["run"] == "2026-12-19T211500+0100_model"
     assert rows[0]["model"] == "made-up-model"
     assert rows[0]["name"] == "Made-up good item"
     assert rows[0]["tags"] == "coding"

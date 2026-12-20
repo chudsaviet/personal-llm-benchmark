@@ -182,7 +182,7 @@ def test_error_and_stale_verdicts_are_not_used():
 
 def test_summarize_reads_last_record_wins(tmp_path):
     q1, q2 = question(0), question(1)
-    run = RunDir.create(tmp_path / "runs", "2026-12-19T201500-model", {"model": "m"})
+    run = RunDir.create(tmp_path / "runs", "2026-12-19T211500+0100_model", {"model": "m"})
     append_jsonl(run.answers_path, {"id": q1.id, "status": "error", "error": "x"})
     append_jsonl(run.answers_path, {"id": q1.id, **_answer()})
     append_jsonl(run.answers_path, {"id": q2.id, **_answer()})
@@ -195,7 +195,7 @@ def test_summarize_reads_last_record_wins(tmp_path):
     assert [item.id for item in summary.items] == [q1.id]
     assert summary.items[0].score == pytest.approx(0.7)
     assert summary.incomplete is True
-    assert summary.run["name"] == "2026-12-19T201500-model"
+    assert summary.run["name"] == "2026-12-19T211500+0100_model"
     assert summary.run["model"] == "m"
 
 
@@ -241,7 +241,7 @@ def _verdict(item_id, sample, score, reasoning="judge reasoning"):
         "score": score,
         "reasoning": reasoning,
         "usage": {},
-        "finished_at": "2026-12-19T20:15:03Z",
+        "finished_at": "2026-12-19T21:15:03+01:00",
     }
 
 

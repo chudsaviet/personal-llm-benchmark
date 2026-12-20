@@ -7,6 +7,7 @@ from personal_llm_benchmark.config import (
     Config,
     ConfigError,
     Endpoint,
+    Judge,
     api_key_for,
     apply_overrides,
     load_config,
@@ -105,8 +106,8 @@ def test_loads_valid_config(tmp_path):
 def test_minimal_config_uses_defaults(tmp_path):
     config = load_config(write(tmp_path, MINIMAL))
 
-    assert config.judge.samples == 1
-    assert dict(config.judge.params) == {"temperature": 1.0}
+    assert config.judge.samples == 3
+    assert dict(config.judge.params) == {"temperature": 0.0}
     assert config.endpoints["local"].concurrency == 1
     assert config.endpoints["local"].api_key_env is None
     assert config.models["qwen-local"].params == {}
@@ -273,17 +274,31 @@ def test_judge_samples_must_be_at_least_one(tmp_path, value):
         load_config(write(tmp_path, text))
 
 
-@pytest.mark.parametrize("value", ["0", "0.0", "-0.5"])
-def test_judge_temperature_must_be_positive(tmp_path, value):
+@pytest.mark.parametrize("value", ["-0.5", "hot", "true"])
+def test_judge_temperature_must_be_a_number_at_least_zero(tmp_path, value):
     text = edit("params: {temperature: 1.0}", f"params: {{temperature: {value}}}")
-    with pytest.raises(ConfigError, match="temperature must be a number greater than 0"):
+    with pytest.raises(ConfigError, match=r"judge.params: temperature must be a number >= 0"):
         load_config(write(tmp_path, text))
 
 
-def test_judge_params_without_temperature_are_rejected(tmp_path):
+@pytest.mark.parametrize("value", ["0", "0.0"])
+def test_judge_temperature_may_be_zero(tmp_path, value):
+    text = edit("params: {temperature: 1.0}", f"params: {{temperature: {value}}}")
+
+    assert load_config(write(tmp_path, text)).judge.params["temperature"] == 0
+
+
+def test_judge_params_without_temperature_get_zero(tmp_path):
     text = edit("params: {temperature: 1.0}", "params: {max_tokens: 100}")
-    with pytest.raises(ConfigError, match="temperature must be a number greater than 0"):
-        load_config(write(tmp_path, text))
+
+    params = dict(load_config(write(tmp_path, text)).judge.params)
+
+    assert params == {"temperature": 0.0, "max_tokens": 100}
+
+
+def test_judge_default_matches_the_dataclass_default():
+    assert Judge(model="m").params == {"temperature": 0.0}
+    assert Judge(model="m").samples == 3
 
 
 def test_truncated_divisor_defaults_to_two_and_must_be_positive(tmp_path):

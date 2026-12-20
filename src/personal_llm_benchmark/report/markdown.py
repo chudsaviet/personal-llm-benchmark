@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary
+from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary, model_line
 
 
 def _num(value: float | None, digits: int = 3) -> str:
@@ -86,6 +86,7 @@ def format_markdown(summary: Summary) -> str:
     lines += [
         "## Overall",
         "",
+        f"- Model: {_inline(model_line(summary.run))}",
         f"- Judge: {_inline(summary.judge_label)}",
         f"- Failure threshold: {summary.threshold}",
         f"- Score: {_num(summary.score)}",

@@ -9,6 +9,7 @@ from personal_llm_benchmark.client import ChatClient, RetryPolicy
 from personal_llm_benchmark.config import Judge, Model
 from personal_llm_benchmark.judge import (
     JUDGE_SCHEMA,
+    ChangedJudgeError,
     VerdictError,
     judge_input_sha256,
     judge_prompt_sha256,
@@ -361,13 +362,7 @@ async def test_judge_json_is_written_once_but_tracks_the_latest_samples(tmp_path
 
     await judge_run(run, client, questions=[make_question(Q1)], samples=1)
     first_text = config_path.read_text(encoding="utf-8")
-    await judge_run(
-        run,
-        client,
-        questions=[make_question(Q1)],
-        samples=2,
-        judge=Judge(model="judge-a", samples=5, params={"temperature": 0.3}),
-    )
+    await judge_run(run, client, questions=[make_question(Q1)], samples=2)
     await client.aclose()
 
     snapshot = json.loads(config_path.read_text(encoding="utf-8"))
@@ -377,6 +372,48 @@ async def test_judge_json_is_written_once_but_tracks_the_latest_samples(tmp_path
     assert snapshot["prompt_sha256"] == judge_prompt_sha256()
     assert snapshot["model"]["model"] == "fake-judge-model"
     assert "base_url" not in first_text and "api_key" not in first_text
+
+
+async def test_judging_with_other_params_than_judge_json_records_is_refused(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate."})
+    await judge_run(run, client, questions=[make_question(Q1)], samples=1)
+    calls = len(endpoint.requests)
+
+    with pytest.raises(ChangedJudgeError, match=r"params .*1\.0.* are now .*0\.3"):
+        await judge_run(
+            run,
+            client,
+            questions=[make_question(Q1)],
+            samples=2,
+            judge=Judge(model="judge-a", samples=2, params={"temperature": 0.3}),
+        )
+    await client.aclose()
+
+    assert len(endpoint.requests) == calls
+    snapshot = json.loads((run.judgments_path("judge-a").parent / "judge.json").read_text())
+    assert snapshot["samples"] == 1 and snapshot["params"] == {"temperature": 1.0}
+
+
+async def test_judging_with_another_api_model_than_judge_json_records_is_refused(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate."})
+    await judge_run(run, client, questions=[make_question(Q1)], samples=1)
+
+    other = Model(name="judge-a", endpoint=JUDGE_MODEL.endpoint, model="other-judge-model")
+    with pytest.raises(ChangedJudgeError, match="other-judge-model"):
+        await run_judgments(
+            run=run,
+            label="judge-a",
+            questions=[make_question(Q1)],
+            judge=JUDGE,
+            judge_model=other,
+            client=client,
+            retry=FAST,
+        )
+    await client.aclose()
 
 
 async def test_error_messages_contain_no_personal_text(tmp_path):

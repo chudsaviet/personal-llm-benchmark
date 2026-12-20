@@ -2,7 +2,8 @@
 
 Both files hold numbers and ids only, like summary.json. Multi-valued cells (tags,
 per-sample scores) are joined with ``;`` so each row stays one record. Every row
-names its run and model, so the CSVs of several runs can be concatenated.
+names its run, model, served model and quantization, so the CSVs of several runs
+can be concatenated.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from personal_llm_benchmark.scoring import GroupStats, Summary
 ITEMS_HEADER = (
     "run",
     "model",
+    "served_model",
+    "quantization",
     "id",
     "name",
     "source",
@@ -30,6 +33,8 @@ ITEMS_HEADER = (
 GROUPS_HEADER = (
     "run",
     "model",
+    "served_model",
+    "quantization",
     "kind",
     "name",
     "item_count",
@@ -54,7 +59,8 @@ def _render(header: tuple[str, ...], rows: list[list[object]]) -> str:
 
 
 def _run_cells(summary: Summary) -> list[object]:
-    return [_cell(summary.run.get("name")), _cell(summary.run.get("model"))]
+    run = summary.run
+    return [_cell(run.get(key)) for key in ("name", "model", "served_model", "quantization")]
 
 
 def format_items_csv(summary: Summary) -> str:

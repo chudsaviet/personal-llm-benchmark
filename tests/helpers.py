@@ -50,6 +50,23 @@ def error_body(message: str = "scripted error") -> dict[str, Any]:
     return {"error": {"message": message, "type": "fake_error"}}
 
 
+def llama_models(model_id: str, ftype: str = "Q5_K - Medium") -> dict[str, Any]:
+    """A ``GET /v1/models`` body as llama-server sends it for one loaded model."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model_id,
+                "aliases": [model_id],
+                "object": "model",
+                "created": 0,
+                "owned_by": "llamacpp",
+                "meta": {"n_params": 27_000_000_000, "ftype": ftype},
+            }
+        ],
+    }
+
+
 class FakeEndpoint:
     """Plays an OpenAI-compatible server.
 
@@ -58,6 +75,9 @@ class FakeEndpoint:
     return an exception to raise. ``delay_s`` makes every reply slow. Parsed request
     bodies are recorded in ``requests``; ``max_in_flight`` is the peak number of
     requests being served at once.
+
+    ``models`` is the reply to ``GET /models`` (a 404, as from a server that is not
+    llama.cpp, by default). Those requests are counted in ``model_listings`` only.
     """
 
     def __init__(
@@ -65,7 +85,10 @@ class FakeEndpoint:
         script: list[Step] | None = None,
         handler: Handler | None = None,
         delay_s: float = 0.0,
+        models: Step = (404, {"error": {"message": "not found", "type": "fake_error"}}),
     ) -> None:
+        self.models = models
+        self.model_listings = 0
         self._script = list(script or [])
         self._handler = handler
         self.delay_s = delay_s
@@ -77,6 +100,12 @@ class FakeEndpoint:
         return httpx2.AsyncClient(transport=httpx2.MockTransport(self._respond))
 
     async def _respond(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            self.model_listings += 1
+            if isinstance(self.models, BaseException):
+                raise self.models
+            status, payload = self.models
+            return httpx2.Response(status, json=payload)
         body = json.loads(request.content)
         self.requests.append(body)
         self.in_flight += 1

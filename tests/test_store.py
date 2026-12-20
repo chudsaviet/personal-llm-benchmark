@@ -1,4 +1,6 @@
 import json
+import re
+import time
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -7,6 +9,7 @@ from personal_llm_benchmark.store import (
     LatestRecords,
     RunDir,
     append_jsonl,
+    now_iso,
     read_jsonl_latest,
     run_name,
     sha256_text,
@@ -21,9 +24,9 @@ def test_sha256_text_is_hex_digest_of_utf8():
 
 def test_run_dir_create_open_and_manifest_roundtrip(tmp_path):
     manifest = {"schema_version": 1, "model": "qwen-local", "item_ids": ["a", "b"]}
-    run = RunDir.create(tmp_path / "runs", "2026-12-19T201500-qwen-local", manifest)
+    run = RunDir.create(tmp_path / "runs", "2026-12-19T211500+0100_qwen-local", manifest)
 
-    assert run.path == tmp_path / "runs" / "2026-12-19T201500-qwen-local"
+    assert run.path == tmp_path / "runs" / "2026-12-19T211500+0100_qwen-local"
     reopened = RunDir.open(run.path)
     assert reopened.read_manifest() == manifest
 
@@ -128,23 +131,46 @@ def test_corrupted_middle_line_raises(tmp_path):
     assert "not json" not in str(excinfo.value)  # no record content in errors
 
 
-def test_run_name_uses_utc_timestamp():
+@pytest.fixture
+def local_zone(monkeypatch):
+    """Make the process's local timezone Berlin (UTC+1 in winter, UTC+2 in summer)."""
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_run_name_uses_local_timestamp_with_offset(local_zone):
     moment = datetime(2026, 12, 19, 20, 15, 0, tzinfo=UTC)
 
-    assert run_name("qwen-local", moment) == "2026-12-19T201500-qwen-local"
+    assert run_name("qwen-local", moment) == "2026-12-19T211500+0100_qwen-local"
 
 
-def test_run_name_converts_other_offsets_to_utc():
-    local = datetime(2026, 12, 19, 22, 15, 0, tzinfo=timezone(timedelta(hours=2)))
+def test_run_name_follows_daylight_saving(local_zone):
+    moment = datetime(2026, 7, 1, 20, 15, 0, tzinfo=UTC)
 
-    assert run_name("qwen-local", local) == "2026-12-19T201500-qwen-local"
+    assert run_name("qwen-local", moment) == "2026-07-01T221500+0200_qwen-local"
 
 
-def test_run_name_defaults_to_now():
+def test_run_name_converts_other_offsets_to_local(local_zone):
+    elsewhere = datetime(2026, 12, 19, 22, 15, 0, tzinfo=timezone(timedelta(hours=-5)))
+
+    assert run_name("qwen-local", elsewhere) == "2026-12-20T041500+0100_qwen-local"
+
+
+def test_run_name_defaults_to_now(local_zone):
     name = run_name("m")
 
-    assert name.endswith("-m")
-    assert len(name) == len("2026-12-19T201500-") + 1
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d{6}\+0[12]00_m", name)
+
+
+def test_now_iso_is_local_with_offset(local_zone):
+    stamp = now_iso()
+
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+0[12]:00", stamp)
+    parsed = datetime.fromisoformat(stamp)
+    assert abs(datetime.now(UTC) - parsed) < timedelta(minutes=1)
 
 
 def test_run_name_rejects_path_separators():
@@ -204,3 +230,16 @@ def test_latest_records_raises_on_corruption_before_a_record(tmp_path):
         handle.write('{"id": "b", "v": 2}\n')
     with pytest.raises(ValueError, match="corrupted record on line 2"):
         reader.refresh()
+
+
+def test_run_name_separates_a_negative_offset_from_the_model(monkeypatch):
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        name = run_name("qwen-local", datetime(2026, 12, 19, 20, 15, 0, tzinfo=UTC))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+    assert name == "2026-12-19T121500-0800_qwen-local"
+    assert name.split("_", 1) == ["2026-12-19T121500-0800", "qwen-local"]

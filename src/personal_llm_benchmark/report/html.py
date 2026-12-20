@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from html import escape
 
-from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary
+from personal_llm_benchmark.scoring import GroupStats, ItemResult, Summary, model_line
 
 _CSS = """
 body { font-family: system-ui, sans-serif; margin: 2rem; color: #1d1d1f; background: #fff; }
@@ -222,6 +222,7 @@ def format_html(summary: Summary) -> str:
         )
     parts.append('<div class="numbers">')
     for label, value in (
+        ("Model", model_line(summary.run)),
         ("Score", _num(summary.score)),
         ("Std dev", _num(summary.score_stdev)),
         ("Failure rate", _pct(summary.failure_rate)),

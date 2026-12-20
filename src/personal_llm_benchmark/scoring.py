@@ -379,7 +379,22 @@ def run_info(run_dir: RunDir) -> dict[str, Any]:
     for key in ("started_at", "model", "program_version"):
         if key in manifest:
             info[key] = manifest[key]
+    served = manifest.get("served_model")
+    if isinstance(served, dict):
+        info["served_model"] = served.get("name")
+        info["quantization"] = served.get("quantization")
     return info
+
+
+def model_line(run: dict[str, Any]) -> str:
+    """``qwen3-27b Q5_K_M (local-llama)``, or the config name alone when the server did
+    not report its model."""
+    name = str(run.get("model", "?"))
+    served = run.get("served_model")
+    if not served:
+        return name
+    quantization = run.get("quantization")
+    return f"{served} {quantization} ({name})" if quantization else f"{served} ({name})"
 
 
 def summarize(

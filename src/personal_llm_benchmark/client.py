@@ -15,6 +15,8 @@ import openai
 from openai import AsyncOpenAI
 from openai.resources.chat.completions import AsyncCompletions
 
+from personal_llm_benchmark.served import ServedModel, pick_served_model
+
 if TYPE_CHECKING:
     import httpx2
 
@@ -28,6 +30,7 @@ _SDK_CREATE_KWARGS = frozenset(
     if parameter.kind is inspect.Parameter.KEYWORD_ONLY
 ) - {"extra_body"}
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+SERVED_MODEL_TIMEOUT_S = 15
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,11 @@ class ClientError(Exception):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class NoServedModelError(ClientError):
+    """The endpoint answered the model listing but names no llama.cpp model: it is
+    most likely another kind of server."""
 
 
 @dataclass(frozen=True)
@@ -182,6 +190,28 @@ class ChatClient:
                 if attempt + 1 < attempts:
                     await self._sleep(self._backoff(attempt))
             raise ClientError(f"model {model}: gave up after {attempts} attempts ({failure})")
+
+    async def served_model(self, model: str) -> ServedModel:
+        """The llama.cpp model this endpoint serves for ``model``, from ``GET /models``.
+
+        One try, as the run can still be named without it. Raises ``ClientError`` when
+        the request fails or the endpoint reports no llama.cpp model for ``model``.
+        """
+        try:
+            # The raw reply, as llama-server's listing need not fit the SDK's model types.
+            raw = await self._client.models.with_raw_response.list(timeout=SERVED_MODEL_TIMEOUT_S)
+            body = raw.http_response.json()
+        except openai.APIStatusError as exc:
+            raise ClientError(f"listing models: HTTP {exc.status_code}", exc.status_code) from None
+        except openai.APIError as exc:
+            raise ClientError(f"listing models: {type(exc).__name__}") from None
+        except ValueError:
+            raise ClientError("listing models: the reply is not JSON") from None
+        entries = body.get("data") if isinstance(body, dict) else None
+        served = pick_served_model(entries if isinstance(entries, list) else [], model)
+        if served is None:
+            raise NoServedModelError(f"model {model}: the endpoint names no llama.cpp model for it")
+        return served
 
     async def aclose(self) -> None:
         await self._client.close()

@@ -78,8 +78,8 @@ Completions API, so the benchmark talks to it directly.
        params: {max_tokens: 4096}
    judge:
      model: big-hosted
-     samples: 1
-     params: {temperature: 1.0}
+     samples: 3                   # the default: three verdicts per answer, averaged
+     params: {temperature: 0.0}   # the default; raise it so several samples differ
    ```
 
 3. Run the benchmark:
@@ -89,7 +89,9 @@ Completions API, so the benchmark talks to it directly.
    ```
 
    This answers every question, judges each answer, and writes the report to
-   a new directory under `personal/runs/`. The terminal summary shows the score
+   a new directory under `personal/runs/`, named after the model and
+   quantization llama-server reports (such as
+   `2026-12-20T115405-0800_qwen3.8-27b_Q5_K_M`). The terminal summary shows the score
    and failure rate. `report.md` and `report.html` in that directory have the
    details. `items.csv` (one row per question) and `groups.csv` (one row per
    tag and per source) hold the numbers for spreadsheets and graphs.
@@ -104,8 +106,9 @@ Useful options: `--tag coding` to limit questions by tag, `--limit 20` to try
 a few first, `--model-parallelism N` and `--judge-parallelism N` for how many
 requests the model under test (default 1) and the judge (default 4) get at once
 (also `parallelism: {model: 1, judge: 4}` in the config; each endpoint's
-`concurrency` still caps them), and `--samples 3` for more judge samples per answer (`report` then expects as
-many verdicts per item as the run was last judged with; the default is 1).
+`concurrency` still caps them), and `--samples N` for how many judge verdicts
+are averaged per answer (default 3, or `judge.samples` in the config; `report`
+then expects as many verdicts per item as the run was last judged with).
 Each stage can also run
 alone (`answer`, `judge`, `report`), on a new run or on an existing one with
 `--run DIR`; see `--help`. A stage on an existing run covers only that run's

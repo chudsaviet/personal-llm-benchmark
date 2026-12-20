@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from helpers import FakeEndpoint, project_handler, write_project
+from helpers import FakeEndpoint, llama_models, project_handler, write_project
 
 from personal_llm_benchmark import cli
 from personal_llm_benchmark.cli import main
@@ -44,7 +44,7 @@ def test_run_creates_all_outputs_and_numbers_match(tmp_path, fake, capsys):
 
     assert code == 0
     run = _only_run(tmp_path)
-    assert run.name.endswith("-under")
+    assert run.name.endswith("_under")
 
     manifest = json.loads((run / "run.json").read_text(encoding="utf-8"))
     assert manifest["model"] == "under"
@@ -100,8 +100,8 @@ def test_compare_two_runs_over_shared_items(tmp_path, fake, capsys):
     capsys.readouterr()
 
     runs = sorted((tmp_path / "runs").iterdir())
-    full = next(r for r in runs if r.name.endswith("-under"))
-    coding = next(r for r in runs if r.name.endswith("-other"))
+    full = next(r for r in runs if r.name.endswith("_under"))
+    coding = next(r for r in runs if r.name.endswith("_other"))
     markdown = tmp_path / "compare.md"
 
     code = main(["compare", str(full), str(coding), "--markdown", str(markdown)])
@@ -155,3 +155,117 @@ def test_run_passes_question_position_to_answer_and_judge_logs(tmp_path, fake, c
     assert "answer [3/4]" in text and "judge [3/4]" in text
     assert "Asking" not in text
     assert "answer [1/1]" not in text and "judge [1/1]" not in text
+
+
+def test_run_is_named_after_the_llama_cpp_model_and_quantization(tmp_path, fake, capsys):
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q5_K_M.gguf"))
+    config, questions = write_project(tmp_path)
+
+    code = main(["run", "--config", str(config), "--questions", str(questions), "--model", "under"])
+
+    assert code == 0
+    run = _only_run(tmp_path)
+    assert run.name.endswith("_qwen-27b_Q5_K_M")
+    assert fake.model_listings == 1
+    manifest = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    assert manifest["model"] == "under"
+    assert manifest["served_model"] == {
+        "id": "/srv/models/qwen-27b-Q5_K_M.gguf",
+        "name": "qwen-27b",
+        "quantization": "Q5_K_M",
+        "ftype": "Q5_K - Medium",
+    }
+    assert "Model: qwen-27b Q5_K_M (under)" in capsys.readouterr().out
+    assert "- Model: qwen-27b Q5_K_M (under)" in (run / "report.md").read_text(encoding="utf-8")
+    items = (run / "items.csv").read_text(encoding="utf-8").splitlines()
+    assert items[0].startswith("run,model,served_model,quantization,")
+    assert f"{run.name},under,qwen-27b,Q5_K_M," in items[1]
+
+
+def test_run_falls_back_to_the_config_name_with_a_warning(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+
+    code = main(["run", "--config", str(config), "--questions", str(questions), "--model", "under"])
+
+    assert code == 0
+    run = _only_run(tmp_path)
+    assert run.name.endswith("_under")
+    assert json.loads((run / "run.json").read_text(encoding="utf-8"))["served_model"] is None
+    assert "WARNING: served model of under unknown" in capsys.readouterr().err
+
+
+def test_answer_on_a_run_refuses_when_the_server_now_serves_another_model(tmp_path, fake, capsys):
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q5_K_M.gguf"))
+    config, questions = write_project(tmp_path)
+    common = ["--config", str(config), "--questions", str(questions)]
+    assert main(["answer", *common, "--model", "under", "--limit", "1"]) == 0
+    run = _only_run(tmp_path)
+    answered = len(fake.requests)
+    capsys.readouterr()
+
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q8_0.gguf", "Q8_0"))
+    assert main(["answer", *common, "--run", str(run)]) == 2
+
+    err = capsys.readouterr().err
+    assert "the run was started with qwen-27b Q5_K_M, but under now serves qwen-27b Q8_0" in err
+    assert len(fake.requests) == answered  # nothing was asked
+
+
+def test_answer_on_a_run_accepts_the_same_model_from_another_path(tmp_path, fake):
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q5_K_M.gguf"))
+    config, questions = write_project(tmp_path)
+    common = ["--config", str(config), "--questions", str(questions)]
+    assert main(["answer", *common, "--model", "under", "--limit", "1"]) == 0
+    run = _only_run(tmp_path)
+
+    fake.models = (200, llama_models("/new/place/qwen-27b-Q5_K_M.gguf"))
+    assert main(["answer", *common, "--run", str(run)]) == 0
+
+
+def test_answer_speed_is_saved_under_the_served_model(tmp_path, fake):
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q5_K_M.gguf"))
+    config, questions = write_project(tmp_path)
+    (tmp_path / "timings.json").write_text(json.dumps({"answer:under": 999.0}), encoding="utf-8")
+
+    args = ["--config", str(config), "--questions", str(questions), "--model", "under"]
+    assert main(["run", *args]) == 0
+
+    timings = json.loads((tmp_path / "timings.json").read_text(encoding="utf-8"))
+    assert "answer:under@qwen-27b_Q5_K_M" in timings
+    assert timings["answer:under"] == 999.0  # another model's speed, left alone
+
+
+def test_answer_on_a_run_with_the_same_served_model_does_not_warn(tmp_path, fake, capsys):
+    fake.models = (200, llama_models("/srv/models/qwen-27b-Q5_K_M.gguf"))
+    config, questions = write_project(tmp_path)
+    common = ["--config", str(config), "--questions", str(questions)]
+    assert main(["answer", *common, "--model", "under", "--limit", "1"]) == 0
+    run = _only_run(tmp_path)
+    capsys.readouterr()
+
+    assert main(["answer", *common, "--run", str(run)]) == 0
+
+    assert "WARNING" not in capsys.readouterr().err
+    assert fake.model_listings == 2
+
+
+def test_judge_refuses_a_run_judged_at_another_temperature(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    common = ["--config", str(config), "--questions", str(questions)]
+    assert main(["run", *common, "--model", "under"]) == 0
+    run = _only_run(tmp_path)
+    calls = len(fake.requests)
+    config.write_text(
+        config.read_text(encoding="utf-8").replace(
+            "  samples: 3\n", "  samples: 3\n  params: {temperature: 1.0}\n"
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    assert main(["judge", *common, "--run", str(run)]) == 1
+
+    err = capsys.readouterr().err
+    assert "judge-m: the run was judged with other settings" in err
+    assert "{'temperature': 0.0} are now {'temperature': 1.0}" in err
+    assert len(fake.requests) == calls

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -51,7 +52,9 @@ def make_client(endpoint: FakeEndpoint, concurrency: int = 1) -> ChatClient:
 
 @pytest.fixture
 def run(tmp_path) -> RunDir:
-    return RunDir.create(tmp_path / "runs", "2026-12-19T201500-under-test", {"schema_version": 1})
+    return RunDir.create(
+        tmp_path / "runs", "2026-12-19T211500+0100_under-test", {"schema_version": 1}
+    )
 
 
 def answers(run: RunDir) -> dict:
@@ -86,7 +89,7 @@ async def test_successful_run_writes_answers(run):
     assert record["status"] == "ok"
     assert record["question_sha256"] == question_sha256(questions[1])
     assert record["served_model"] == "served-x"
-    assert record["finished_at"].endswith("Z")
+    assert datetime.fromisoformat(record["finished_at"]).utcoffset() is not None
     assert record["latency_s"] >= 0
     # Each question is asked once; the order is random (see ask_order).
     assert sorted(r["messages"][-1]["content"] for r in endpoint.requests) == [

@@ -8,7 +8,6 @@ import logging
 import math
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 from string import Template
@@ -22,6 +21,8 @@ from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import (
     RunDir,
     append_jsonl,
+    now_iso,
+    read_json,
     read_jsonl_latest,
     sha256_text,
     update_json,
@@ -274,10 +275,6 @@ class _Mode:
         log.debug("judge [%d/%d] %s name: %s", *shown, question.id, question.name)
 
 
-def _now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 async def _judge_item(
     *,
     verdict_path: Path,
@@ -348,7 +345,7 @@ async def _judge_item(
         error = refusal  # every form refused: not the form
     if error is not None or call is None:
         append_jsonl(
-            verdict_path, {**base, "status": "error", "error": str(error), "finished_at": _now()}
+            verdict_path, {**base, "status": "error", "error": str(error), "finished_at": now_iso()}
         )
         mode.progress(question, sample, f"failed: {error}", ok=False)
         return "error"
@@ -358,13 +355,37 @@ async def _judge_item(
         "score": call.score,
         "reasoning": call.reasoning,
         "usage": call.usage,
-        "finished_at": _now(),
+        "finished_at": now_iso(),
     }
     append_jsonl(verdict_path, record)
     # Reasoning quotes the answer, so it is shown only at DEBUG (--verbose).
     log.debug("verdict for %s sample %d:\n%s", question.id, sample, indent(call.reasoning))
     mode.progress(question, sample, f"score {call.score:.2f}")
     return "ok"
+
+
+class ChangedJudgeError(Exception):
+    """The judge's settings differ from those its earlier verdicts in the run used."""
+
+
+def _check_judge_settings(path: Path, judge_model: Model, params: Mapping[str, Any]) -> None:
+    """Refuse to add verdicts made with another API model or other params than the
+    ones ``judge.json`` records, so one set of verdicts never mixes two settings."""
+    recorded = read_json(path)
+    if recorded is None:
+        return
+    changes = []
+    recorded_model = (recorded.get("model") or {}).get("model")
+    if recorded_model != judge_model.model:
+        changes.append(f"model {recorded_model!r} is now {judge_model.model!r}")
+    if recorded.get("params") != dict(params):
+        changes.append(f"params {recorded.get('params')} are now {dict(params)}")
+    if changes:
+        raise ChangedJudgeError(
+            f"{path.parent.name}: the run was judged with other settings ("
+            + "; ".join(changes)
+            + f"). Restore them, or delete {path.parent} to judge the run again."
+        )
 
 
 async def run_judgments(
@@ -386,8 +407,9 @@ async def run_judgments(
 
     Verdicts go to ``judgments/<label>/verdicts.jsonl``; ``judge.json`` beside them is
     written on the first run, and its ``samples`` is set to ``samples`` on every run,
-    so ``report`` knows how many verdicts each item needs. Only answers whose last
-    record is ``ok`` are judged, and only when they answered the current question
+    so ``report`` knows how many verdicts each item needs. A judge whose API model or
+    params differ from those ``judge.json`` records raises ``ChangedJudgeError``. Only
+    answers whose last record is ``ok`` are judged, and only when they answered the current question
     text; the others are counted in ``changed``. With ``eta``, each progress line
     ends with the estimated time left. At most ``parallelism`` samples are judged at
     once (the endpoint's ``concurrency`` caps them too).
@@ -400,6 +422,7 @@ async def run_judgments(
         raise ValueError("samples must be an integer >= 1")
 
     verdict_path = run.judgments_path(label)
+    _check_judge_settings(verdict_path.parent / "judge.json", judge_model, judge.params)
     update_json(
         verdict_path.parent / "judge.json",
         {
@@ -412,7 +435,7 @@ async def run_judgments(
             "samples": total,
             "params": dict(judge.params),
             "prompt_sha256": judge_prompt_sha256(),
-            "created_at": _now(),
+            "created_at": now_iso(),
         },
         {"samples": total},
     )

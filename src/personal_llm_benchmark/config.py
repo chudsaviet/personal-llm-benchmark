@@ -40,11 +40,18 @@ class Model:
     params: Mapping[str, Any] = field(default_factory=dict)
 
 
+DEFAULT_JUDGE_TEMPERATURE = 0.0
+# Verdicts per answer; an item's score is their mean.
+DEFAULT_JUDGE_SAMPLES = 3
+
+
 @dataclass(frozen=True)
 class Judge:
     model: str
-    samples: int = 1
-    params: Mapping[str, Any] = field(default_factory=lambda: {"temperature": 1.0})
+    samples: int = DEFAULT_JUDGE_SAMPLES
+    params: Mapping[str, Any] = field(
+        default_factory=lambda: {"temperature": DEFAULT_JUDGE_TEMPERATURE}
+    )
 
 
 @dataclass(frozen=True)
@@ -189,18 +196,12 @@ def _parse_judge(path: Path, value: Any, models: Mapping[str, Model]) -> Judge:
     if model not in models:
         _fail(path, where, f"model {model!r} is not defined in models")
 
-    params = (
-        {"temperature": 1.0}
-        if body.get("params") is None
-        else _params(path, where, body["params"], positive_temperature=True)
-    )
-    temperature = params.get("temperature")
-    if not _is_number(temperature) or temperature <= 0:
-        _fail(path, f"{where}.params", "temperature must be a number greater than 0")
+    # Temperature 0.0 unless set, so a verdict depends on the answer, not on chance.
+    params = {"temperature": DEFAULT_JUDGE_TEMPERATURE, **_params(path, where, body.get("params"))}
 
     return Judge(
         model=model,
-        samples=_integer(path, where, body, "samples", default=1, minimum=1),
+        samples=_integer(path, where, body, "samples", default=DEFAULT_JUDGE_SAMPLES, minimum=1),
         params=params,
     )
 
@@ -263,9 +264,7 @@ def _parse_parallelism(path: Path, value: Any) -> Parallelism:
     )
 
 
-def _params(
-    path: Path, where: str, value: Any, *, positive_temperature: bool = False
-) -> dict[str, Any]:
+def _params(path: Path, where: str, value: Any) -> dict[str, Any]:
     """Validate a `params` mapping. Unknown parameter names pass through to the API.
 
     Names the client's SDK does not take as keywords are sent in the request body
@@ -282,10 +281,7 @@ def _params(
         _fail(path, f"{where}.params", "extra_body must be a mapping")
     if "temperature" in body:
         temperature = body["temperature"]
-        if positive_temperature:
-            if not _is_number(temperature) or temperature <= 0:
-                _fail(path, f"{where}.params", "temperature must be a number greater than 0")
-        elif not _is_number(temperature) or temperature < 0:
+        if not _is_number(temperature) or temperature < 0:
             _fail(path, f"{where}.params", "temperature must be a number >= 0")
     if "max_tokens" in body and (
         isinstance(body["max_tokens"], bool)

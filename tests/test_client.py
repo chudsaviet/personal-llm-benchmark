@@ -2,7 +2,7 @@ import asyncio
 
 import httpx2
 import pytest
-from helpers import BASE_URL, FakeEndpoint, chat_completion, error_body
+from helpers import BASE_URL, FakeEndpoint, chat_completion, error_body, llama_models
 
 from personal_llm_benchmark.client import ChatClient, ClientError, RetryPolicy
 
@@ -241,3 +241,57 @@ async def test_params_unknown_to_the_sdk_reach_the_request_body():
     assert sent["cache_prompt"] is True
     assert sent["mirostat"] == 2
     assert "extra_body" not in sent
+
+
+async def test_served_model_reads_llama_cpp_listing():
+    endpoint = FakeEndpoint(models=(200, llama_models("/srv/m/qwen-27b-Q5_K_M.gguf")))
+    client = make_client(endpoint, [])
+
+    served = await client.served_model("local-model")
+
+    assert (served.name, served.quantization) == ("qwen-27b", "Q5_K_M")
+    assert endpoint.model_listings == 1
+    await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        (404, error_body()),
+        (200, {"object": "list", "data": [{"id": "gpt-x", "object": "model"}]}),
+        httpx2.ConnectError("refused"),
+        (200, [1, 2]),
+        (200, {"models": []}),
+        (200, {"data": "not a list"}),
+        (200, {"data": ["not an entry"]}),
+    ],
+)
+async def test_served_model_fails_once_without_llama_cpp_model(models):
+    endpoint = FakeEndpoint(models=models)
+    sleeps: list[float] = []
+    client = make_client(endpoint, sleeps)
+
+    with pytest.raises(ClientError):
+        await client.served_model("gpt-x")
+
+    assert endpoint.model_listings == 1
+    assert sleeps == []
+    await client.aclose()
+
+
+async def test_served_model_rejects_a_reply_that_is_not_json():
+    def html(_request):
+        return httpx2.Response(200, text="<html>hi</html>", headers={"content-type": "text/html"})
+
+    client = ChatClient(
+        base_url=BASE_URL,
+        api_key=None,
+        concurrency=1,
+        retry=FAST,
+        timeout_s=5,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(html)),
+    )
+
+    with pytest.raises(ClientError, match="not JSON"):
+        await client.served_model("m")
+    await client.aclose()

@@ -16,7 +16,7 @@ says what it does, and [FORMAT.md](FORMAT.md) defines the question files.
 | Results        | One directory per run under `personal/runs/`, holding JSONL files.              |
 | Resume         | Each stage skips items it has already finished in that run directory.          |
 | Judge output   | Structured JSON (`reasoning`, `score`) via a JSON schema.                       |
-| Judge samples  | 1 judgment per answer by default; more are averaged. Configurable.              |
+| Judge samples  | 3 judgments per answer by default, averaged. Configurable.                      |
 | Prompting      | Plain chat: one user message, no system prompt unless a profile sets one.       |
 | Concurrency    | `asyncio` with a semaphore per endpoint, plus retries with backoff.             |
 | Reports        | Terminal summary, Markdown, HTML, and a cross-run `compare` command.            |
@@ -111,8 +111,8 @@ models:
 
 judge:
   model: big-hosted            # any entry from `models`
-  samples: 1                   # default 1; set higher to average several judgments
-  params: {temperature: 1.0}   # > 0, so samples can differ
+  samples: 3                   # default 3: verdicts per answer, averaged into its score
+  params: {temperature: 0.0}   # the default; raise it (> 0) for samples > 1 to differ
 
 scoring:
   failure_threshold: 0.3
@@ -135,7 +135,7 @@ retry:
   environment variable that holds the key. At startup, `.env` in the working
   directory is loaded if present (it is already in `.gitignore`).
 - CLI flags override config values for one invocation, for example
-  `--model qwen-local`, `--judge big-hosted`, `--samples 3`,
+  `--model qwen-local`, `--judge big-hosted`, `--samples 5`,
   `--concurrency 4`, `--model-parallelism 2`, `--judge-parallelism 8`,
   `--tag coding`, `--limit 20`.
 - The effective configuration of a run, without secrets, is saved in the run
@@ -177,7 +177,7 @@ For each question, in a new random order each run (`ask_order`):
 ```json
 {"id": "…", "question_sha256": "…", "status": "ok", "answer": "…",
  "reasoning": "…", "usage": {"prompt_tokens": 120, "completion_tokens": 512},
- "latency_s": 14.2, "served_model": "…", "finished_at": "2026-12-19T20:15:03Z"}
+ "latency_s": 14.2, "served_model": "…", "finished_at": "2026-12-19T21:15:03+01:00"}
 ```
 
 `question_sha256` is a hash of the text the model was given. On error, the
@@ -237,7 +237,11 @@ if both hashes match what they would be now. Verdicts written before
 
 Verdicts go under `judgments/<judge-label>/`, where the label is the judge
 model's config name. Judging one run with two judges keeps both sets of
-verdicts side by side.
+verdicts side by side. `judge.json` records the judge's API model and params
+(temperature included, 0.0 unless set) when the run is first judged; judging
+it later with another API model or other params is refused (exit 1), so one
+set of verdicts never mixes two settings. Restore the settings, or delete that
+`judgments/<judge-label>/` directory to judge the run again.
 
 ### report
 
@@ -271,7 +275,8 @@ Outputs:
   show the full texts.
 - **`summary.json`:** the numbers in machine-readable form, used by
   `compare`.
-- **`items.csv`:** one row per judged item (run, model, id, name, source, tags,
+- **`items.csv`:** one row per judged item (run, model, served model,
+  quantization, id, name, source, tags,
   score, sample scores, spread, tokens, latency, and `truncated`: `true`
   when the answer hit the token limit), for spreadsheets and plotting. Tags
   and sample scores are joined with `;`; an unknown latency is an empty
@@ -279,8 +284,9 @@ Outputs:
 - **`groups.csv`:** one row for the whole run (`kind` = `all`, left out
   when nothing is judged), then one per tag (`kind` = `tag`) and per source
   (`kind` = `source`), with item count, score, failure rate, tokens and mean
-  latency. Every row of both files carries the run and model names, so the
-  CSVs of several runs can be concatenated.
+  latency. Every row of both files carries the run name, the model's config
+  name and the served model and quantization (empty when the server did not
+  report them), so the CSVs of several runs can be concatenated.
 
 ### run
 
@@ -309,9 +315,9 @@ compared unfairly.
 ## Run directories
 
 ```
-personal/runs/2026-12-19T201500-qwen-local/
+personal/runs/2026-12-19T211500+0100_qwen3.8-27b_Q5_K_M/
   run.json                     manifest: config snapshot, program version, judge prompt hash,
-                               question file hashes, item ids, start time
+                               question file hashes, item ids, start time, served model
   answers.jsonl
   judgments/
     big-hosted/
@@ -324,7 +330,29 @@ personal/runs/2026-12-19T201500-qwen-local/
   report.html
 ```
 
-- A new run gets a new directory named `<UTC timestamp>-<model name>`.
+- A new run gets a new directory named
+  `<local timestamp with UTC offset>_<served model>_<quantization>`, e.g.
+  `2026-12-19T211500+0100_qwen3.8-27b_Q5_K_M`. Before creating it, the program
+  asks the model's endpoint `GET /v1/models` once. llama-server lists the
+  loaded model there with its `id` (the `--alias` or the GGUF path) and
+  `meta.ftype` (such as `Q5_K - Medium`). The served model is the file name
+  without directory, `.gguf`, shard suffix (`-00001-of-00003`) and trailing
+  quantization; the quantization is `meta.ftype` as GGUF file names spell it
+  (`Q5_K_M`). With one model loaded, it is used whatever name the config
+  sends; with several (router mode), the one whose id or alias is the config's
+  `model`. `run.json` keeps them as
+  `"served_model": {"id", "name", "quantization", "ftype"}`. When the endpoint
+  answers but names no llama.cpp model (another kind of server), or cannot be
+  asked (a warning is logged then), `served_model` is `null` and the directory
+  is named `<timestamp>_<model config name>`. The name is cut to 100
+  characters of ASCII letters, digits and `._+-`. `answer --run DIR` asks again
+  and refuses (exit 2) when the server now serves another model name or
+  quantization than the run was started with, so a run never mixes two models;
+  the file's path may change. Speeds for the time-left estimate are kept in
+  `timings.json` beside the config; the answer stage's under
+  `answer:<model config name>@<served model>_<quantization>` when the server
+  reported its model, so each model loaded has its own. All recorded times are local ISO 8601 with their UTC
+  offset.
   `--run DIR` points a stage at an existing run instead.
 - JSONL files are only ever appended to, one complete line per write and
   flushed at once, so a crash loses at most the request in flight.

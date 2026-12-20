@@ -12,14 +12,19 @@ import random
 import textwrap
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from personal_llm_benchmark.client import ChatClient, ChatResult, ClientError
 from personal_llm_benchmark.config import Model
 from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
-from personal_llm_benchmark.store import RunDir, append_jsonl, read_jsonl_latest, sha256_text
+from personal_llm_benchmark.store import (
+    RunDir,
+    append_jsonl,
+    now_iso,
+    read_jsonl_latest,
+    sha256_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,10 +72,6 @@ def _build_messages(question: Question, model: Model) -> list[dict[str, str]]:
         messages.append({"role": "system", "content": model.system_prompt})
     messages.append({"role": "user", "content": build_user_text(question)})
     return messages
-
-
-def _now_utc() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def ask_order(questions: Sequence[Question]) -> list[Question]:
@@ -178,7 +179,7 @@ async def run_answers(
                     "question_sha256": current_hash,
                     "status": "error",
                     "error": str(exc),
-                    "finished_at": _now_utc(),
+                    "finished_at": now_iso(),
                 },
             )
             stats.errors += 1
@@ -197,7 +198,7 @@ async def run_answers(
             "usage": result.usage,
             "latency_s": result.latency_s,
             "served_model": result.served_model,
-            "finished_at": _now_utc(),
+            "finished_at": now_iso(),
         }
         if truncated:
             record["truncated"] = True
