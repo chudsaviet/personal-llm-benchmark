@@ -153,4 +153,5 @@ def test_run_passes_question_position_to_answer_and_judge_logs(tmp_path, fake, c
     assert main(["run", *args]) == 0
     text = capsys.readouterr().err
     assert "answer [3/4]" in text and "judge [3/4]" in text
+    assert "answer [3/4]: asking 1 question(s), 0 already done, 1 left" in text
     assert "answer [1/1]" not in text and "judge [1/1]" not in text

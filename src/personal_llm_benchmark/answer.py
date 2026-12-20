@@ -119,7 +119,18 @@ async def run_answers(
     done = 0
     if eta is not None:
         eta.start("answer", total)
-    if total:
+    if total and position is not None:
+        # A caller that runs one question at a time: say where this one is in the run.
+        index, count = position
+        log.info(
+            "answer [%d/%d]: asking %d question(s), %d already done, %d left",
+            index,
+            count,
+            total,
+            stats.skipped,
+            count - index,
+        )
+    elif total:
         log.info("answer: asking %d question(s), %d already done", total, stats.skipped)
 
     def progress(question: Question, outcome: str, ok: bool = True) -> None:
