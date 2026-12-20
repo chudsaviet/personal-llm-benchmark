@@ -119,8 +119,8 @@ answers it again in that run.
    served by [llama.cpp](https://github.com/ggml-org/llama.cpp) through its
    OpenAI-compatible API, or a hosted model through its provider's API.
 3. A strong frontier model acts as the judge. It compares each new answer with
-   the reference and gives it a score between 0.0 and 1.0, never exactly
-   either.
+   the reference and gives it a score between 0.0 (random gibberish) and 1.0
+   (the quality of the biggest, best frontier model), never exactly either.
 4. The run reports two numbers:
    - **Score:** the average of all per-question scores.
    - **Failure rate:** the share of questions that scored below 0.3.

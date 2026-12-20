@@ -187,7 +187,9 @@ For each successful answer to the current question text, the judge is called
 `report` would not use their verdicts.) Each call
 gets the judge prompt (`prompts/judge.md`) with `context`, `question`, the
 reference `answer`, `judge_notes` and the candidate's answer, as FORMAT.md
-describes. The reference is a strong guide, not ground truth.
+describes. The reference is a strong guide, not ground truth. The scale is
+anchored at both ends: 1.0 is the quality of the biggest, best frontier model,
+0.0 is random gibberish.
 
 The response must match this schema, requested through
 `response_format: {"type": "json_schema", ...}`:

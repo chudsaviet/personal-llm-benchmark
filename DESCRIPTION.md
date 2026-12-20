@@ -33,7 +33,8 @@ verdicts, logs, and any other file that could hold personal content.
 3. Give the judge the question, the reference answer and the candidate's
    answer.
 4. The judge scores the candidate's answer with a number in the interval
-   **(0.0, 1.0)**: higher is better, and neither 0.0 nor 1.0 is ever given.
+   **(0.0, 1.0)**: 1.0 is the quality of the biggest, best frontier model,
+   0.0 is random gibberish, and neither end is ever given exactly.
 5. Combine the per-question scores into an overall score and a failure rate.
 
 ## Scoring
