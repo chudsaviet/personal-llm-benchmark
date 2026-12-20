@@ -297,10 +297,10 @@ def test_item_needs_all_expected_samples_and_ignores_extra_ones():
 
 
 def test_verdict_for_another_judge_input_is_not_used():
-    from personal_llm_benchmark.judge import render_judge_prompt
+    from personal_llm_benchmark.judge import judge_input_sha256
 
     q = question(0)
-    current = sha256_text(render_judge_prompt(q, CANDIDATE_TEXT))
+    current = judge_input_sha256(q, CANDIDATE_TEXT)
     answers = {q.id: _answer()}
     fresh = {(q.id, 0): {**_verdict(q.id, 0, 0.9), "judge_input_sha256": current}}
     assert _build([q], answers, fresh).items[0].score == pytest.approx(0.9)

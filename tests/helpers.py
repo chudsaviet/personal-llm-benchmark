@@ -184,7 +184,7 @@ def write_project(root) -> tuple:
 def project_handler(body: dict[str, Any], _index: int) -> tuple[int, dict[str, Any]]:
     """Plays the made-up model under test and the made-up judge."""
     if body["model"] == JUDGE_API_MODEL:
-        candidate = body["messages"][0]["content"].rsplit("## Candidate answer", 1)[1].strip()
+        candidate = body["messages"][-1]["content"].rsplit("## Candidate answer", 1)[1].strip()
         verdict = {"reasoning": "made-up reasoning", "score": JUDGE_SCORES[candidate]}
         return 200, chat_completion(json.dumps(verdict))
     question = body["messages"][-1]["content"]

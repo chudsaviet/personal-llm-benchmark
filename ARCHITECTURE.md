@@ -67,7 +67,8 @@ src/personal_llm_benchmark/
     html.py         self-contained report.html
     compare.py      several runs side by side
   prompts/
-    judge.md        judge instructions, versioned with the code
+    judge.md        judge instructions (user message), versioned with the code
+    judge_system.md judge score scale (system message)
 tests/
 prompts/extract.md  extraction instructions for people (not loaded at runtime)
 scripts/fill_ids.py kept as is; the `fill-ids` command calls the same code
@@ -184,12 +185,15 @@ record has `"status": "error"` and an error message instead of the answer.
 
 For each successful answer to the current question text, the judge is called
 `samples` times. (Answers to an older question text are skipped and counted, as
-`report` would not use their verdicts.) Each call
-gets the judge prompt (`prompts/judge.md`) with `context`, `question`, the
-reference `answer`, `judge_notes` and the candidate's answer, as FORMAT.md
-describes. The reference is a strong guide, not ground truth. The scale is
-anchored at both ends: 1.0 is the quality of the biggest, best frontier model,
-0.0 is random gibberish.
+`report` would not use their verdicts.) Each call sends two messages:
+
+- a system message (`prompts/judge_system.md`) that explains the score scale,
+  anchored at both ends: 1.0 is the quality of the biggest, best frontier
+  model, 0.0 is random gibberish;
+- a user message, the judge prompt (`prompts/judge.md`) filled in with
+  `context`, `question`, the reference `answer`, `judge_notes` and the
+  candidate's answer, as FORMAT.md describes. The reference is a strong guide,
+  not ground truth.
 
 The response must match this schema, requested through
 `response_format: {"type": "json_schema", ...}`:
@@ -213,9 +217,10 @@ The response must match this schema, requested through
  "status": "ok", "score": 0.72, "reasoning": "…", "usage": {…}, "finished_at": "…"}
 ```
 
-`judge_input_sha256` is a hash of the filled-in judge prompt, so it changes
-when the candidate answer, `question`, `context`, the reference `answer`,
-`judge_notes` or `prompts/judge.md` change. A verdict counts as current only
+`judge_input_sha256` is a hash of the system message and the filled-in judge
+prompt, so it changes when the candidate answer, `question`, `context`, the
+reference `answer`, `judge_notes`, `prompts/judge.md` or
+`prompts/judge_system.md` change. A verdict counts as current only
 if both hashes match what they would be now. Verdicts written before
 `judge_input_sha256` existed lack it and are checked on `answer_sha256` alone.
 

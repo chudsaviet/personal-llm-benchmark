@@ -71,14 +71,47 @@ class JudgeStats:
     json_schema_fallback: bool = False
 
 
-def load_judge_prompt() -> str:
-    """The judge instructions shipped in the package (``prompts/judge.md``)."""
-    path = resources.files("personal_llm_benchmark").joinpath("prompts", "judge.md")
+def _load_prompt(name: str) -> str:
+    path = resources.files("personal_llm_benchmark").joinpath("prompts", name)
     return path.read_text(encoding="utf-8")
 
 
+def load_judge_prompt() -> str:
+    """The judge's user message template shipped in the package (``prompts/judge.md``)."""
+    return _load_prompt("judge.md")
+
+
+def load_judge_system_prompt() -> str:
+    """The judge's system message, which explains the score scale
+    (``prompts/judge_system.md``)."""
+    return _load_prompt("judge_system.md")
+
+
+def _join_for_hash(system: str, user: str) -> str:
+    # The shipped system text holds no NUL, so the split point is unambiguous.
+    return f"{system}\0{user}"
+
+
 def judge_prompt_sha256() -> str:
-    return sha256_text(load_judge_prompt())
+    """Hash of both shipped judge prompts: the system message and the user template."""
+    return sha256_text(_join_for_hash(load_judge_system_prompt(), load_judge_prompt()))
+
+
+def judge_messages(system: str, user: str) -> list[dict[str, str]]:
+    """The messages of one judge call: the scale as system message, then the item."""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def judge_input_sha256(
+    question: Question,
+    candidate: str,
+    prompt: str | None = None,
+    system: str | None = None,
+) -> str:
+    """Hash of everything the judge is given for one item: the system message and the
+    rendered user message. A change to either makes earlier verdicts stale."""
+    system = load_judge_system_prompt() if system is None else system
+    return sha256_text(_join_for_hash(system, render_judge_prompt(question, candidate, prompt)))
 
 
 def render_judge_prompt(question: Question, candidate: str, prompt: str | None = None) -> str:
@@ -148,6 +181,7 @@ async def judge_one(
     model: Model,
     prompt_text: str,
     *,
+    system_text: str,
     params: Mapping[str, Any],
     use_json_schema: bool = True,
     attempts: int = 1,
@@ -165,7 +199,7 @@ async def judge_one(
             "type": "json_schema",
             "json_schema": {"name": "judge_verdict", "schema": JUDGE_SCHEMA, "strict": True},
         }
-    messages = [{"role": "user", "content": prompt_text}]
+    messages = judge_messages(system_text, prompt_text)
     failure = "no attempt made"
     for _ in range(attempts):
         try:
@@ -222,6 +256,8 @@ async def _judge_item(
     candidate_sha256: str,
     sample: int,
     prompt: str,
+    system: str,
+    input_sha256: str,
     judge: Judge,
     judge_model: Model,
     client: ChatClient,
@@ -230,18 +266,19 @@ async def _judge_item(
 ) -> str:
     """Judge one sample, append its record, and return ``"ok"`` or ``"error"``.
 
-    ``prompt`` is the rendered judge prompt. A 400/422 to a json_schema request may
-    mean the endpoint does not take the schema, or something else (a too-long prompt).
-    So the item is tried once more without the schema: only if that succeeds is the
-    schema switched off for the rest of the run. If the plain request is refused too,
-    the original error is kept; if it is taken but the reply is no valid verdict, the
-    schema is switched off and that verdict error is recorded.
+    ``prompt`` is the rendered user message, ``system`` the system message, and
+    ``input_sha256`` the hash of both (``judge_input_sha256``). A 400/422 to a
+    json_schema request may mean the endpoint does not take the schema, or something
+    else (a too-long prompt). So the item is tried once more without the schema: only if
+    that succeeds is the schema switched off for the rest of the run. If the plain
+    request is refused too, the original error is kept; if it is taken but the reply is
+    no valid verdict, the schema is switched off and that verdict error is recorded.
     """
     base = {
         "id": question.id,
         "sample": sample,
         "answer_sha256": candidate_sha256,
-        "judge_input_sha256": sha256_text(prompt),
+        "judge_input_sha256": input_sha256,
     }
 
     async def ask(use_json_schema: bool) -> JudgeCall:
@@ -249,6 +286,7 @@ async def _judge_item(
             client,
             judge_model,
             prompt,
+            system_text=system,
             params=judge.params,
             use_json_schema=use_json_schema,
             attempts=retry.attempts,
@@ -346,6 +384,7 @@ async def run_judgments(
     answers = read_jsonl_latest(run.answers_path, "id")
     verdicts = read_jsonl_latest(verdict_path, ("id", "sample"))
     judge_prompt = load_judge_prompt()
+    judge_system = load_judge_system_prompt()
     mode = _Mode(eta=eta)
     stats = JudgeStats()
 
@@ -362,7 +401,7 @@ async def run_judgments(
         candidate = answer.get("answer", "")
         candidate_sha256 = sha256_text(candidate)
         prompt = render_judge_prompt(question, candidate, judge_prompt)
-        input_sha256 = sha256_text(prompt)
+        input_sha256 = judge_input_sha256(question, candidate, judge_prompt, judge_system)
         for sample in range(total):
             verdict = verdicts.get((question.id, sample))
             # Stale if the answer, the question's texts or the judge prompt changed since.
@@ -377,6 +416,8 @@ async def run_judgments(
                     candidate_sha256=candidate_sha256,
                     sample=sample,
                     prompt=prompt,
+                    system=judge_system,
+                    input_sha256=input_sha256,
                     judge=judge,
                     judge_model=judge_model,
                     client=client,

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from personal_llm_benchmark.answer import question_sha256
-from personal_llm_benchmark.judge import load_judge_prompt, render_judge_prompt, verdict_is_current
+from personal_llm_benchmark.judge import judge_input_sha256, load_judge_prompt, verdict_is_current
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
@@ -282,7 +282,7 @@ def _has_stale_verdict(
     if not isinstance(candidate, str):
         return False
     candidate_sha = sha256_text(candidate)
-    input_sha = sha256_text(render_judge_prompt(question, candidate, judge_prompt))
+    input_sha = judge_input_sha256(question, candidate, judge_prompt)
     return any(
         verdict.get("status") == "ok"
         and verdict.get("answer_sha256") == candidate_sha
@@ -308,7 +308,7 @@ def _judged_item(
     if not isinstance(candidate, str):
         return None
     candidate_sha = sha256_text(candidate)
-    input_sha = sha256_text(render_judge_prompt(question, candidate, judge_prompt))
+    input_sha = judge_input_sha256(question, candidate, judge_prompt)
 
     judged: list[tuple[float, str]] = []
     for sample in range(samples):

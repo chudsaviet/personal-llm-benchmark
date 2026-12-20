@@ -10,10 +10,11 @@ from personal_llm_benchmark.config import Judge, Model
 from personal_llm_benchmark.judge import (
     JUDGE_SCHEMA,
     VerdictError,
+    judge_input_sha256,
     judge_prompt_sha256,
     load_judge_prompt,
+    load_judge_system_prompt,
     parse_verdict,
-    render_judge_prompt,
     run_judgments,
 )
 from personal_llm_benchmark.questions import Question
@@ -116,7 +117,10 @@ def test_prompt_ships_with_placeholders_and_hash():
     prompt = load_judge_prompt()
     for name in ("context", "question", "reference_answer", "judge_notes", "candidate_answer"):
         assert f"${name}" in prompt
-    assert judge_prompt_sha256() == sha256_text(prompt)
+    system = load_judge_system_prompt()
+    assert "random gibberish" in system and "frontier" in system
+    assert "$" not in system  # not a template: no placeholders
+    assert judge_prompt_sha256() == sha256_text(f"{system}\0{prompt}")
 
 
 def test_schema_is_strict_object():
@@ -176,8 +180,9 @@ async def test_schema_path_success(tmp_path):
     assert request["response_format"]["type"] == "json_schema"
     assert request["response_format"]["json_schema"]["strict"] is True
     assert request["response_format"]["json_schema"]["schema"] == JUDGE_SCHEMA
-    assert len(request["messages"]) == 1 and request["messages"][0]["role"] == "user"
-    assert "Made-up candidate." in request["messages"][0]["content"]
+    assert [m["role"] for m in request["messages"]] == ["system", "user"]
+    assert request["messages"][0]["content"] == load_judge_system_prompt()
+    assert "Made-up candidate." in request["messages"][-1]["content"]
 
     record = verdicts(run)[(Q1, 0)]
     assert record["status"] == "ok"
@@ -316,7 +321,7 @@ async def test_ok_verdicts_for_a_replaced_answer_are_judged_again(tmp_path):
 
     assert (stats.ok, stats.skipped) == (2, 0)
     assert len(endpoint.requests) == 4
-    assert "New candidate." in endpoint.requests[-1]["messages"][0]["content"]
+    assert "New candidate." in endpoint.requests[-1]["messages"][-1]["content"]
     new_sha = sha256_text("New candidate.")
     assert {v["answer_sha256"] for v in verdicts(run).values()} == {new_sha}
 
@@ -417,10 +422,10 @@ async def test_verdicts_record_judge_input_and_go_stale_when_the_reference_chang
 
     await judge_run(run, client, questions=[original], samples=1)
     record = verdicts(run)[(Q1, 0)]
-    assert record["judge_input_sha256"] == sha256_text(render_judge_prompt(original, "Candidate."))
-    assert record["judge_input_sha256"] == sha256_text(
-        endpoint.requests[0]["messages"][0]["content"]
-    )
+    assert record["judge_input_sha256"] == judge_input_sha256(original, "Candidate.")
+    sent = endpoint.requests[0]["messages"]
+    system, user = sent[0]["content"], sent[1]["content"]
+    assert record["judge_input_sha256"] == sha256_text(f"{system}\0{user}")
 
     # Same question text (so the answer stays current), but a corrected reference.
     corrected = make_question(Q1, answer="Corrected made-up reference.")
@@ -429,7 +434,7 @@ async def test_verdicts_record_judge_input_and_go_stale_when_the_reference_chang
 
     assert (stats.ok, stats.skipped) == (1, 0)
     assert len(endpoint.requests) == 2
-    assert "Corrected made-up reference." in endpoint.requests[-1]["messages"][0]["content"]
+    assert "Corrected made-up reference." in endpoint.requests[-1]["messages"][-1]["content"]
 
 
 async def test_verdicts_without_judge_input_hash_are_kept(tmp_path):
@@ -466,13 +471,13 @@ async def test_answers_to_an_older_question_text_are_not_judged(tmp_path):
 
     assert (stats.ok, stats.changed) == (1, 1)
     assert len(endpoint.requests) == 1
-    assert "Candidate two." in endpoint.requests[0]["messages"][0]["content"]
+    assert "Candidate two." in endpoint.requests[0]["messages"][-1]["content"]
     assert (Q1, 0) not in verdicts(run)
 
 
 async def test_400_that_is_not_about_the_schema_keeps_the_schema_on(tmp_path):
     def handler(body, index):
-        if "Candidate one." in body["messages"][0]["content"]:
+        if "Candidate one." in body["messages"][-1]["content"]:
             return 400, error_body("context length exceeded")
         return 200, chat_completion(GOOD)
 
@@ -484,10 +489,10 @@ async def test_400_that_is_not_about_the_schema_keeps_the_schema_on(tmp_path):
     await client.aclose()
 
     assert (stats.ok, stats.errors, stats.json_schema_fallback) == (1, 1, False)
-    first_item = [b for b in endpoint.requests if "Candidate one." in b["messages"][0]["content"]]
+    first_item = [b for b in endpoint.requests if "Candidate one." in b["messages"][-1]["content"]]
     # Tried once with the schema, once without; both refused.
     assert [has_schema(b) for b in first_item] == [True, False]
-    second_item = [b for b in endpoint.requests if "Candidate two." in b["messages"][0]["content"]]
+    second_item = [b for b in endpoint.requests if "Candidate two." in b["messages"][-1]["content"]]
     assert [has_schema(b) for b in second_item] == [True]
     record = verdicts(run)[(Q1, 0)]
     assert record["status"] == "error"
