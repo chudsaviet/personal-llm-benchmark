@@ -164,7 +164,7 @@ endpoint's `base_url`. It is the only module that does network I/O.
 
 ### answer
 
-For each question, in order of its `id`:
+For each question, in a new random order each run (`ask_order`):
 
 1. Build the messages: an optional system prompt from the model profile, then
    one user message holding `context` (if present), a blank line, and
@@ -268,8 +268,8 @@ Outputs:
 ### run
 
 `run` does `answer`, `judge` and `report` with the same settings, one question at a
-time. For each question (by id) it answers, then judges that answer's samples, then
-prints one progress line: the question's score, the running average and standard
+time, in a new random order each run. For each question it answers, then judges that
+answer's samples, then prints one progress line: the question's score, the running average and standard
 deviation over every judged item so far, the number of judged items, and the time left
 for the whole run. The summary behind those running numbers is built with the same code
 as `report`, so the last line matches the report. Each question reads only the records

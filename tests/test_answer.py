@@ -6,6 +6,7 @@ from helpers import BASE_URL, FakeEndpoint, chat_completion, error_body
 
 from personal_llm_benchmark.answer import (
     ChangedQuestionError,
+    ask_order,
     build_user_text,
     question_sha256,
     run_answers,
@@ -87,8 +88,8 @@ async def test_successful_run_writes_answers(run):
     assert record["served_model"] == "served-x"
     assert record["finished_at"].endswith("Z")
     assert record["latency_s"] >= 0
-    # Requests go out in id order when concurrency is 1.
-    assert [r["messages"][-1]["content"] for r in endpoint.requests] == [
+    # Each question is asked once; the order is random (see ask_order).
+    assert sorted(r["messages"][-1]["content"] for r in endpoint.requests) == [
         "Made-up question a about tea?",
         "Made-up question b about tea?",
     ]
@@ -197,10 +198,11 @@ async def test_limit_counts_only_model_calls(run):
     )
     await client.aclose()
 
-    # "a" is already answered and is skipped; the limit applies to "b" and "c" only.
+    # "a" is already answered and is skipped; the limit applies to two of "b", "c", "d",
+    # which are picked in random order.
     assert (stats.ok, stats.skipped) == (2, 1)
     assert len(endpoint.requests) == 2
-    assert set(answers(run)) == {"a", "b", "c"}
+    assert len(answers(run)) == 3 and "a" in answers(run)
 
 
 async def test_reasoning_and_usage_are_stored(run):
@@ -302,3 +304,14 @@ async def test_parallelism_limits_questions_in_flight(run, parallelism):
 
     assert stats.ok == 6
     assert endpoint.max_in_flight == parallelism
+
+
+def test_ask_order_is_a_random_permutation_of_the_questions():
+    questions = [make_question(c) for c in "abcdef"]
+    orders = set()
+    for _ in range(20):
+        ordered = ask_order(questions)
+        assert sorted(q.id for q in ordered) == sorted(q.id for q in questions)
+        orders.add(tuple(q.id for q in ordered))
+    assert len(orders) > 1  # 20 shuffles of 6 items are not all the same order
+    assert [q.id for q in questions] == list("abcdef")  # the input list is not reordered

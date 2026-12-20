@@ -22,7 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from personal_llm_benchmark import __version__, fill_ids
-from personal_llm_benchmark.answer import AnswerStats, ChangedQuestionError, run_answers
+from personal_llm_benchmark.answer import (
+    AnswerStats,
+    ChangedQuestionError,
+    ask_order,
+    run_answers,
+)
 from personal_llm_benchmark.client import ChatClient, RetryPolicy
 from personal_llm_benchmark.compare import (
     CompareError,
@@ -647,7 +652,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     run = _create_run(args.config, setup, model_name)
     print(f"Run directory: {run.path}", flush=True)
     config = setup.config
-    ordered = sorted(setup.questions, key=lambda q: q.id)
+    ordered = ask_order(setup.questions)
     samples = _expected_samples(run, config, None)
     eta = _plan_eta(args.config, setup, model_name, judging=True, per_question=True)
     eta.begin_run("answer")

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import textwrap
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -62,6 +64,13 @@ def _now_utc() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def ask_order(questions: Sequence[Question]) -> list[Question]:
+    """The questions in a new random order, so each run asks them in a different order."""
+    ordered = list(questions)
+    random.shuffle(ordered)
+    return ordered
+
+
 async def run_answers(
     *,
     run: RunDir,
@@ -93,7 +102,7 @@ async def run_answers(
     pending: list[tuple[Question, str]] = []
     changed: list[str] = []
 
-    for question in sorted(questions, key=lambda q: q.id):
+    for question in ask_order(questions):
         current_hash = question_sha256(question)
         last = existing.get(question.id)
         if last is not None and last.get("status") == "ok":
