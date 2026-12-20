@@ -274,6 +274,15 @@ async def test_system_prompt_is_sent_first(run):
     ]
 
 
+def test_indent_cuts_long_text_to_1024_characters():
+    from personal_llm_benchmark.answer import indent
+
+    assert indent("short\ntext") == "    short\n    text"
+    cut = indent("x" * 1500)
+    assert cut == "    " + "x" * 1024 + "\n    ..."
+    assert indent("y" * 1024) == "    " + "y" * 1024
+
+
 async def test_error_records_do_not_contain_question_text(run):
     question = make_question("a", question="Made-up secret question text?")
     endpoint = FakeEndpoint(script=[(400, error_body("nope"))])

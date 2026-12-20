@@ -340,7 +340,8 @@ Running a stage again on the same run directory continues where it stopped:
 - Nothing is sent anywhere except the configured endpoints.
 - Logs go to stderr and contain item ids, never names or question text. Names
   appear only at DEBUG, and answer and reasoning text only at DEBUG too, so they
-  show only with `--verbose`.
+  show only with `--verbose`. At DEBUG, answer and reasoning text is cut to its
+  first 1024 characters, with a `...` line when it is longer.
 - The HTML report loads nothing from the network.
 - Tests use made-up data only.
 

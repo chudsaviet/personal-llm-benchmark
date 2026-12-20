@@ -42,9 +42,18 @@ def build_user_text(question: Question) -> str:
     return question.question
 
 
-def indent(text: str) -> str:
-    """``text`` indented for a multi-line log message."""
-    return textwrap.indent(text, "    ", lambda _line: True)
+LOG_TEXT_MAX_CHARS = 1024
+
+
+def indent(text: str, max_chars: int = LOG_TEXT_MAX_CHARS) -> str:
+    """``text`` indented for a multi-line log message, cut to ``max_chars`` characters.
+
+    A cut text ends with a ``...`` line, so a reader can tell it was shortened.
+    """
+    shown = text[:max_chars]
+    if len(text) > max_chars:
+        shown += "\n..."
+    return textwrap.indent(shown, "    ", lambda _line: True)
 
 
 def question_sha256(question: Question) -> str:
