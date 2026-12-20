@@ -12,8 +12,96 @@ one tells you how it does on yours.
 
 ## Status
 
-Early stage. There's no code yet, only the design in
-[DESCRIPTION.md](DESCRIPTION.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
+Early stage. The pipeline runs end to end and is covered by tests against a
+fake endpoint. It has not yet been run on real questions with a real model.
+The design is in [DESCRIPTION.md](DESCRIPTION.md) and
+[ARCHITECTURE.md](ARCHITECTURE.md); the build plan is in [PLAN.md](PLAN.md).
+
+## Install
+
+The project uses [uv](https://docs.astral.sh/uv/). Python 3.15 or newer is
+required.
+
+```sh
+uv sync                 # create .venv and install the dependencies
+uv run pytest           # run the tests
+uv run ruff check .     # lint
+```
+
+## Configure
+
+Copy your question files into `personal/questions/` (see
+[FORMAT.md](FORMAT.md)). Items that have no `id` yet can be filled in with:
+
+```sh
+uv run personal-llm-benchmark fill-ids
+```
+
+Describe your endpoints and models in `personal/config.yaml`. The
+[architecture document](ARCHITECTURE.md#configuration) has a full example.
+API keys are never written to the file: `api_key_env` names an environment
+variable, and a `.env` file in the working directory is loaded if present.
+
+## Walkthrough with llama.cpp
+
+llama.cpp is the main target. Its server speaks the OpenAI-compatible Chat
+Completions API, so the benchmark talks to it directly.
+
+1. Start a model under test:
+
+   ```sh
+   llama-server -m /path/to/model.gguf --port 8080
+   ```
+
+2. Point `personal/config.yaml` at it, with a hosted judge:
+
+   ```yaml
+   schema_version: 1
+   endpoints:
+     local:
+       base_url: http://localhost:8080/v1
+       api_key_env: null
+       concurrency: 1
+     judge-provider:
+       base_url: https://api.provider-a.example/v1
+       api_key_env: PROVIDER_A_API_KEY
+       concurrency: 8
+   models:
+     qwen-local:
+       endpoint: local
+       model: qwen3-32b-q4
+       params: {temperature: 0.7, max_tokens: 4096}
+     big-hosted:
+       endpoint: judge-provider
+       model: provider-a-large
+       params: {max_tokens: 4096}
+   judge:
+     model: big-hosted
+     samples: 3
+     params: {temperature: 1.0}
+   ```
+
+3. Run the benchmark:
+
+   ```sh
+   uv run personal-llm-benchmark run --model qwen-local
+   ```
+
+   This answers every question, judges each answer, and writes the report to
+   a new directory under `personal/runs/`. The terminal summary shows the score
+   and failure rate. `report.md` and `report.html` in that directory have the
+   details.
+
+4. Compare runs over the questions they share:
+
+   ```sh
+   uv run personal-llm-benchmark compare personal/runs/<run-a> personal/runs/<run-b>
+   ```
+
+Useful options: `--tag coding` to limit questions by tag, `--limit 20` to try
+a few first, `--samples 1` for a cheaper judge, and `--reanswer-changed` after
+you edit a question. Each stage can also run alone (`answer`, `judge`,
+`report`); see `--help`.
 
 ## How it works
 
