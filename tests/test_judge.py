@@ -510,3 +510,22 @@ async def test_plain_reply_that_is_no_verdict_still_switches_the_schema_off(tmp_
     record = verdicts(run)[(Q1, 0)]
     assert record["status"] == "error"
     assert "response_format" not in record["error"]  # the real cause: no valid verdict
+
+
+async def test_logs_progress_and_shows_reasoning_only_at_debug(tmp_path, caplog):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Made-up candidate.", Q2: None})
+
+    with caplog.at_level("INFO", logger="personal_llm_benchmark"):
+        await judge_run(run, client, samples=2)
+    assert "judge [1/2]" in caplog.text and "judge [2/2]" in caplog.text
+    assert "score 0.80" in caplog.text
+    assert "Matches the reference" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("DEBUG", logger="personal_llm_benchmark"):
+        await judge_run(run, client, samples=3)  # only the new sample is judged
+    await client.aclose()
+    assert "judge [1/1]" in caplog.text
+    assert "Matches the reference in substance." in caplog.text

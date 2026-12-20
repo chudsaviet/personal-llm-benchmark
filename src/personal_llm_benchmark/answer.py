@@ -7,14 +7,19 @@ Resume). Reads use last-record-wins per item id.
 from __future__ import annotations
 
 import asyncio
+import logging
+import textwrap
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from personal_llm_benchmark.client import ChatClient, ChatResult, ClientError
 from personal_llm_benchmark.config import Model
+from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, append_jsonl, read_jsonl_latest, sha256_text
+
+log = logging.getLogger(__name__)
 
 
 class ChangedQuestionError(Exception):
@@ -33,6 +38,11 @@ def build_user_text(question: Question) -> str:
     if question.context:
         return f"{question.context}\n\n{question.question}"
     return question.question
+
+
+def indent(text: str) -> str:
+    """``text`` indented for a multi-line log message."""
+    return textwrap.indent(text, "    ", lambda _line: True)
 
 
 def question_sha256(question: Question) -> str:
@@ -61,12 +71,14 @@ async def run_answers(
     client: ChatClient,
     reanswer_changed: bool = False,
     limit: int | None = None,
+    eta: Eta | None = None,
 ) -> AnswerStats:
     """Answer every question that has no finished answer yet.
 
     Raises ChangedQuestionError before any request is
     made if a finished answer exists for a question whose text has changed, unless
     `reanswer_changed` is set. `limit` caps the number of model calls.
+    With ``eta``, each progress line ends with the estimated time left.
     """
     existing = read_jsonl_latest(run.answers_path, "id")
     stats = AnswerStats()
@@ -95,7 +107,26 @@ async def run_answers(
     if limit is not None:
         pending = pending[:limit]
 
+    total = len(pending)
+    done = 0
+    if eta is not None:
+        eta.start("answer", total)
+    if total:
+        log.info("answer: asking %d question(s), %d already done", total, stats.skipped)
+
+    def progress(question: Question, outcome: str, ok: bool = True) -> None:
+        nonlocal done
+        done += 1
+        if eta is not None:
+            eta.finish_call("answer", ok)
+            outcome += f"; {eta.describe()}"
+        log.info("answer [%d/%d] %s (%s): %s", done, total, question.id, question.name, outcome)
+
     async def answer_one(question: Question, current_hash: str) -> None:
+        # Question text only at DEBUG (--verbose): see ARCHITECTURE.md, Privacy.
+        log.debug(
+            "asking %s (%s):\n%s", question.id, question.name, indent(build_user_text(question))
+        )
         try:
             result: ChatResult = await client.chat(
                 model=model.model,
@@ -115,6 +146,7 @@ async def run_answers(
                 },
             )
             stats.errors += 1
+            progress(question, f"failed: {exc}", ok=False)
             return
         record: dict[str, Any] = {
             "id": question.id,
@@ -129,6 +161,8 @@ async def run_answers(
         }
         append_jsonl(run.answers_path, record)
         stats.ok += 1
+        log.debug("answer to %s:\n%s", question.id, indent(result.answer))
+        progress(question, f"answered in {result.latency_s:.1f}s")
 
     await asyncio.gather(*(answer_one(q, h) for q, h in pending))
     return stats

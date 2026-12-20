@@ -43,6 +43,7 @@ from personal_llm_benchmark.config import (
     load_config,
     load_dotenv_file,
 )
+from personal_llm_benchmark.eta import Eta, load_timings, save_timings, timings_key
 from personal_llm_benchmark.judge import JudgeStats, run_judgments
 from personal_llm_benchmark.questions import (
     DEFAULT_QUESTIONS_DIR,
@@ -349,6 +350,7 @@ async def _answer(
     model_name: str,
     reanswer_changed: bool,
     pool: ClientPool,
+    eta: Eta | None = None,
 ) -> AnswerStats:
     model = config.models[model_name]
     return await run_answers(
@@ -358,11 +360,17 @@ async def _answer(
         model=model,
         client=pool.for_model(model),
         reanswer_changed=reanswer_changed,
+        eta=eta,
     )
 
 
 async def _judge(
-    *, config: Config, questions: list[Question], run: RunDir, pool: ClientPool
+    *,
+    config: Config,
+    questions: list[Question],
+    run: RunDir,
+    pool: ClientPool,
+    eta: Eta | None = None,
 ) -> JudgeStats:
     judge_model = config.models[config.judge.model]
     return await run_judgments(
@@ -373,6 +381,7 @@ async def _judge(
         judge_model=judge_model,
         client=pool.for_model(judge_model),
         retry=_retry_policy(config),
+        eta=eta,
     )
 
 
@@ -438,6 +447,34 @@ def _report(run: RunDir, setup: Setup, samples_override: int | None = None) -> S
     return summary
 
 
+def _plan_eta(config_path: Path, setup: Setup, model_name: str | None, *, judging: bool) -> Eta:
+    """An estimator for the stages a command runs, with speeds from earlier runs
+    (``timings.json`` beside the config).
+
+    Before the stages start, the call counts are rough: every selected question
+    answered, and judged ``samples`` times. Each stage sets its exact count as it starts.
+    """
+    timings = load_timings(Path(config_path).parent)
+    config = setup.config
+    count = len(setup.questions)
+    eta = Eta()
+
+    def add(stage: str, name: str, calls: int) -> None:
+        eta.add_stage(
+            stage,
+            name,
+            calls,
+            prior_s=timings.get(timings_key(stage, name)),
+            concurrency=config.endpoints[config.models[name].endpoint].concurrency,
+        )
+
+    if model_name is not None:
+        add("answer", model_name, count)
+    if judging:
+        add("judge", config.judge.model, count * config.judge.samples)
+    return eta
+
+
 # --- commands ------------------------------------------------------------------
 
 
@@ -452,6 +489,8 @@ def _cmd_answer(args: argparse.Namespace) -> int:
         run = _create_run(args.config, setup, model_name)
         log.info("new run directory: %s", run.path)
 
+    eta = _plan_eta(args.config, setup, model_name, judging=False)
+
     async def body(pool: ClientPool) -> AnswerStats:
         return await _answer(
             config=setup.config,
@@ -460,9 +499,13 @@ def _cmd_answer(args: argparse.Namespace) -> int:
             model_name=model_name,
             reanswer_changed=args.reanswer_changed,
             pool=pool,
+            eta=eta,
         )
 
-    stats = asyncio.run(_with_pool(setup.config, body))
+    try:
+        stats = asyncio.run(_with_pool(setup.config, body))
+    finally:
+        save_timings(Path(args.config).parent, eta)
     _print_answer(stats)
     _log_failures(run, setup.config.judge.model, setup.questions)
     print(f"Run directory: {run.path}")
@@ -473,10 +516,17 @@ def _cmd_judge(args: argparse.Namespace) -> int:
     run = _open_run(args.run)
     setup = _load_setup(args, run)
 
-    async def body(pool: ClientPool) -> JudgeStats:
-        return await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
+    eta = _plan_eta(args.config, setup, None, judging=True)
 
-    stats = asyncio.run(_with_pool(setup.config, body))
+    async def body(pool: ClientPool) -> JudgeStats:
+        return await _judge(
+            config=setup.config, questions=setup.questions, run=run, pool=pool, eta=eta
+        )
+
+    try:
+        stats = asyncio.run(_with_pool(setup.config, body))
+    finally:
+        save_timings(Path(args.config).parent, eta)
     _print_judge(setup.config.judge.model, stats)
     _log_failures(run, setup.config.judge.model, setup.questions)
     print(f"Run directory: {run.path}")
@@ -496,6 +546,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     model_name = _model_under_test(setup.config, None)
     run = _create_run(args.config, setup, model_name)
     print(f"Run directory: {run.path}", flush=True)
+    eta = _plan_eta(args.config, setup, model_name, judging=True)
 
     async def body(pool: ClientPool) -> tuple[AnswerStats, JudgeStats]:
         answers = await _answer(
@@ -505,11 +556,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             model_name=model_name,
             reanswer_changed=False,  # a new run has nothing to answer again
             pool=pool,
+            eta=eta,
         )
-        judged = await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
+        judged = await _judge(
+            config=setup.config, questions=setup.questions, run=run, pool=pool, eta=eta
+        )
         return answers, judged
 
-    answer_stats, judge_stats = asyncio.run(_with_pool(setup.config, body))
+    try:
+        answer_stats, judge_stats = asyncio.run(_with_pool(setup.config, body))
+    finally:
+        save_timings(Path(args.config).parent, eta)
     _print_answer(answer_stats)
     _print_judge(setup.config.judge.model, judge_stats)
     _log_failures(run, setup.config.judge.model, setup.questions)

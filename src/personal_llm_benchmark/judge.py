@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,9 +14,10 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
-from personal_llm_benchmark.answer import question_sha256
+from personal_llm_benchmark.answer import indent, question_sha256
 from personal_llm_benchmark.client import ChatClient, ClientError, RetryPolicy
 from personal_llm_benchmark.config import Judge, Model
+from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import (
     RunDir,
@@ -24,6 +26,8 @@ from personal_llm_benchmark.store import (
     sha256_text,
     update_json,
 )
+
+log = logging.getLogger(__name__)
 
 JUDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -181,10 +185,29 @@ async def judge_one(
 
 @dataclass
 class _Mode:
-    """Shared by all judging tasks of one run: whether json_schema is still tried."""
+    """Shared by all judging tasks of one run: whether json_schema is still tried,
+    and how many of the run's ``total`` judge calls are done (for progress logs)."""
 
     use_json_schema: bool = True
     fallback: bool = False
+    total: int = 0
+    done: int = 0
+    eta: Eta | None = None
+
+    def progress(self, question: Question, sample: int, outcome: str, ok: bool = True) -> None:
+        self.done += 1
+        if self.eta is not None:
+            self.eta.finish_call("judge", ok)
+            outcome += f"; {self.eta.describe()}"
+        log.info(
+            "judge [%d/%d] %s (%s) sample %d: %s",
+            self.done,
+            self.total,
+            question.id,
+            question.name,
+            sample,
+            outcome,
+        )
 
 
 def _now() -> str:
@@ -254,6 +277,7 @@ async def _judge_item(
         append_jsonl(
             verdict_path, {**base, "status": "error", "error": str(error), "finished_at": _now()}
         )
+        mode.progress(question, sample, f"failed: {error}", ok=False)
         return "error"
     record = {
         **base,
@@ -264,6 +288,9 @@ async def _judge_item(
         "finished_at": _now(),
     }
     append_jsonl(verdict_path, record)
+    # Reasoning quotes the answer, so it is shown only at DEBUG (--verbose).
+    log.debug("verdict for %s sample %d:\n%s", question.id, sample, indent(call.reasoning))
+    mode.progress(question, sample, f"score {call.score:.2f}")
     return "ok"
 
 
@@ -277,6 +304,7 @@ async def run_judgments(
     client: ChatClient,
     samples: int | None = None,
     retry: RetryPolicy | None = None,
+    eta: Eta | None = None,
 ) -> JudgeStats:
     """Judge every answered question ``samples`` times, skipping samples that already
     have an ok verdict for the current judge input (see ``verdict_is_current``).
@@ -285,7 +313,8 @@ async def run_judgments(
     written on the first run, and its ``samples`` is set to ``samples`` on every run,
     so ``report`` knows how many verdicts each item needs. Only answers whose last
     record is ``ok`` are judged, and only when they answered the current question
-    text; the others are counted in ``changed``.
+    text; the others are counted in ``changed``. With ``eta``, each progress line
+    ends with the estimated time left.
     """
     retry = RetryPolicy() if retry is None else retry
     total = judge.samples if samples is None else samples
@@ -313,7 +342,7 @@ async def run_judgments(
     answers = read_jsonl_latest(run.answers_path, "id")
     verdicts = read_jsonl_latest(verdict_path, ("id", "sample"))
     judge_prompt = load_judge_prompt()
-    mode = _Mode()
+    mode = _Mode(eta=eta)
     stats = JudgeStats()
 
     pending = []
@@ -352,6 +381,11 @@ async def run_judgments(
                 )
             )
 
+    mode.total = len(pending)
+    if eta is not None:
+        eta.start("judge", mode.total)
+    if pending:
+        log.info("judge %s: %d call(s) to make, %d already done", label, mode.total, stats.skipped)
     outcomes = await asyncio.gather(*pending)
     stats.ok = outcomes.count("ok")
     stats.errors = outcomes.count("error")

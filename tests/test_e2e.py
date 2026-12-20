@@ -1,4 +1,5 @@
 import json
+import shutil
 
 import pytest
 from helpers import FakeEndpoint, project_handler, write_project
@@ -115,3 +116,19 @@ def test_compare_two_runs_over_shared_items(tmp_path, fake, capsys):
     assert "By tag (shared items):" in out
     text = markdown.read_text(encoding="utf-8")
     assert "| score | 0.750 | 0.750 |" in text
+
+
+def test_run_logs_time_left_and_saves_timings(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    args = ["--config", str(config), "--questions", str(questions), "--model", "under"]
+
+    assert main(["run", *args]) == 0
+    err = capsys.readouterr().err
+    assert "answer [1/" in err and " left" in err
+    assert "judge (speed not known yet)" in err  # first run: no judge speed yet
+    timings = json.loads((config.parent / "timings.json").read_text(encoding="utf-8"))
+    assert set(timings) == {"answer:under", "judge:judge-m"}
+
+    shutil.rmtree(_only_run(tmp_path))  # run names have one-second resolution
+    assert main(["run", *args]) == 0
+    assert "speed not known yet" not in capsys.readouterr().err  # speeds from the first run

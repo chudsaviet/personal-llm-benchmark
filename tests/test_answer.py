@@ -255,3 +255,31 @@ async def test_error_records_do_not_contain_question_text(run):
     record = json.loads(raw.splitlines()[0])
     assert record["status"] == "error"
     assert "Made-up secret" not in record["error"]
+
+
+async def test_logs_progress_and_shows_text_only_at_debug(run, caplog):
+    questions = [make_question("a"), make_question("b")]
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(f"Secret answer {i}.")))
+    client = make_client(endpoint)
+
+    with caplog.at_level("INFO", logger="personal_llm_benchmark"):
+        await run_answers(
+            run=run, questions=questions, model_name="under-test", model=MODEL, client=client
+        )
+    info = caplog.text
+    assert "answer [1/2]" in info and "answer [2/2]" in info
+    assert "Item a" in info
+    assert "about tea" not in info and "Secret answer" not in info
+
+    caplog.clear()
+    with caplog.at_level("DEBUG", logger="personal_llm_benchmark"):
+        await run_answers(
+            run=run,
+            questions=[make_question("c")],
+            model_name="under-test",
+            model=MODEL,
+            client=client,
+        )
+    await client.aclose()
+    assert "Made-up question c about tea?" in caplog.text
+    assert "Secret answer" in caplog.text
