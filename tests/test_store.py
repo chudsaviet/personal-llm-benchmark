@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 from personal_llm_benchmark.store import (
+    LatestRecords,
     RunDir,
     append_jsonl,
     read_jsonl_latest,
@@ -170,3 +171,36 @@ def test_invalid_utf8_in_middle_line_raises_value_error(tmp_path):
 
     with pytest.raises(ValueError, match="line 2"):
         read_jsonl_latest(path, "id")
+
+
+def test_latest_records_matches_full_read_after_each_append(tmp_path):
+    path = tmp_path / "answers.jsonl"
+    reader = LatestRecords(path, "id")
+    assert reader.refresh() == {}  # no file yet
+    for index in range(6):
+        append_jsonl(path, {"id": f"x{index % 3}", "v": index})
+        assert reader.refresh() == read_jsonl_latest(path, "id")
+
+
+def test_latest_records_compound_key_and_partial_line(tmp_path):
+    path = tmp_path / "verdicts.jsonl"
+    append_jsonl(path, {"id": "a", "sample": 0, "v": 1})
+    reader = LatestRecords(path, ("id", "sample"))
+    assert reader.refresh() == read_jsonl_latest(path, ("id", "sample"))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"id": "a", "sample": 0, "v"')  # a write in progress
+    assert reader.refresh() == read_jsonl_latest(path, ("id", "sample"))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(": 2}\n")
+    assert reader.refresh()[("a", 0)]["v"] == 2
+
+
+def test_latest_records_raises_on_corruption_before_a_record(tmp_path):
+    path = tmp_path / "answers.jsonl"
+    path.write_text('{"id": "a", "v": 1}\n{broken\n', encoding="utf-8")
+    reader = LatestRecords(path, "id")
+    assert reader.refresh() == {"a": {"id": "a", "v": 1}}  # a broken last line is skipped
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"id": "b", "v": 2}\n')
+    with pytest.raises(ValueError, match="corrupted record on line 2"):
+        reader.refresh()

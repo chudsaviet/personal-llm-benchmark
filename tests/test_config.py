@@ -105,7 +105,7 @@ def test_loads_valid_config(tmp_path):
 def test_minimal_config_uses_defaults(tmp_path):
     config = load_config(write(tmp_path, MINIMAL))
 
-    assert config.judge.samples == 3
+    assert config.judge.samples == 1
     assert dict(config.judge.params) == {"temperature": 1.0}
     assert config.endpoints["local"].concurrency == 1
     assert config.endpoints["local"].api_key_env is None

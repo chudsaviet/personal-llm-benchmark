@@ -182,3 +182,58 @@ def read_jsonl_latest(path: Path, key: str | tuple[str, ...]) -> dict[Any, dict[
         value = record[keys[0]] if isinstance(key, str) else tuple(record[k] for k in keys)
         latest[value] = record
     return latest
+
+
+class LatestRecords:
+    """The last record per key of an append-only JSONL file, read incrementally.
+
+    ``refresh()`` reads only the bytes appended since the last call, so a caller that
+    refreshes after every append does not re-read the whole file. The result is the
+    same as ``read_jsonl_latest`` on the file at that moment. A partial last line (a
+    write in progress) waits for its newline; a broken last line is skipped like
+    ``read_jsonl_latest`` does, and raises once a record follows it.
+    """
+
+    def __init__(self, path: Path, key: str | tuple[str, ...]) -> None:
+        self._path = Path(path)
+        self._key = key
+        self._keys = (key,) if isinstance(key, str) else key
+        self._offset = 0  # bytes consumed
+        self._lines = 0  # complete lines consumed, for error messages
+        self._latest: dict[Any, dict[str, Any]] = {}
+
+    def refresh(self) -> dict[Any, dict[str, Any]]:
+        if not self._path.exists():
+            return self._latest
+        with self._path.open("rb") as handle:
+            handle.seek(self._offset)
+            chunk = handle.read()
+        # Only complete lines (ending in a newline) are read.
+        lines = chunk.split(b"\n")[:-1]
+        broken_at: int | None = None  # line number of a broken line not yet followed by any
+        for line in lines:
+            number = self._lines + 1
+            if broken_at is not None:
+                raise ValueError(f"{self._path}: corrupted record on line {broken_at}")
+            if not line.strip():
+                self._consume(len(line) + 1)
+                continue
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except UnicodeDecodeError, json.JSONDecodeError:
+                broken_at = number  # stays unconsumed: it may still be the last line
+                continue
+            if not isinstance(record, dict) or any(k not in record for k in self._keys):
+                raise ValueError(f"{self._path}: record on line {number} lacks key {self._keys!r}")
+            value = (
+                record[self._keys[0]]
+                if isinstance(self._key, str)
+                else tuple(record[k] for k in self._keys)
+            )
+            self._latest[value] = record
+            self._consume(len(line) + 1)
+        return self._latest
+
+    def _consume(self, size: int) -> None:
+        self._offset += size
+        self._lines += 1

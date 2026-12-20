@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from statistics import pstdev
 from typing import Any
 
 from personal_llm_benchmark.answer import question_sha256
@@ -37,6 +38,13 @@ def overall_score(item_scores: Sequence[float]) -> float:
     if not item_scores:
         raise ValueError("overall score needs at least one item")
     return sum(item_scores) / len(item_scores)
+
+
+def score_stdev(item_scores: Sequence[float]) -> float:
+    """Population standard deviation of the item scores; 0.0 when there is only one."""
+    if not item_scores:
+        raise ValueError("standard deviation needs at least one item")
+    return pstdev(item_scores)
 
 
 def failure_rate(item_scores: Sequence[float], threshold: float) -> float:
@@ -111,6 +119,7 @@ class Summary:
     coverage: float
     incomplete: bool
     score: float | None
+    score_stdev: float | None
     failure_rate: float | None
     total_tokens: int
     mean_latency_s: float | None
@@ -134,6 +143,7 @@ class Summary:
             "coverage": self.coverage,
             "incomplete": self.incomplete,
             "score": self.score,
+            "score_stdev": self.score_stdev,
             "failure_rate": self.failure_rate,
             "total_tokens": self.total_tokens,
             "mean_latency_s": self.mean_latency_s,
@@ -270,6 +280,7 @@ def build_summary(
         coverage=coverage(judged, total),
         incomplete=judged < total,
         score=overall_score(scores) if scores else None,
+        score_stdev=score_stdev(scores) if scores else None,
         failure_rate=failure_rate(scores, threshold) if scores else None,
         total_tokens=sum(item.tokens for item in items),
         mean_latency_s=mean_latency(item.latency_s for item in items),
@@ -352,6 +363,16 @@ def _judged_item(
     )
 
 
+def run_info(run_dir: RunDir) -> dict[str, Any]:
+    """The run's name and the manifest fields a summary shows."""
+    manifest = run_dir.read_manifest()
+    info: dict[str, Any] = {"name": run_dir.path.name}
+    for key in ("started_at", "model", "program_version"):
+        if key in manifest:
+            info[key] = manifest[key]
+    return info
+
+
 def summarize(
     run_dir: RunDir,
     questions: Iterable[Question],
@@ -363,16 +384,10 @@ def summarize(
 
     ``samples`` is the number of judge samples an item needs to count as judged.
     """
-    manifest = run_dir.read_manifest()
-    run_info: dict[str, Any] = {"name": run_dir.path.name}
-    for key in ("started_at", "model", "program_version"):
-        if key in manifest:
-            run_info[key] = manifest[key]
-
     answers = read_jsonl_latest(run_dir.answers_path, "id")
     verdicts = read_jsonl_latest(run_dir.judgments_path(judge_label), ("id", "sample"))
     return build_summary(
-        run=run_info,
+        run=run_info(run_dir),
         judge_label=judge_label,
         threshold=threshold,
         questions=list(questions),

@@ -1,5 +1,4 @@
 import json
-import shutil
 
 import pytest
 from helpers import FakeEndpoint, project_handler, write_project
@@ -118,17 +117,40 @@ def test_compare_two_runs_over_shared_items(tmp_path, fake, capsys):
     assert "| score | 0.750 | 0.750 |" in text
 
 
-def test_run_logs_time_left_and_saves_timings(tmp_path, fake, capsys):
+def test_run_prints_score_and_running_average_after_each_question(tmp_path, fake, capsys):
     config, questions = write_project(tmp_path)
     args = ["--config", str(config), "--questions", str(questions), "--model", "under"]
 
     assert main(["run", *args]) == 0
-    err = capsys.readouterr().err
-    assert "answer [1/" in err and " left" in err
-    assert "judge (speed not known yet)" in err  # first run: no judge speed yet
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line.startswith("[")]
+    assert [line.split()[0] for line in lines] == ["[1/4]", "[2/4]", "[3/4]", "[4/4]"]
+    assert all("score " in line and "average " in line and "std dev " in line for line in lines)
+    assert "(1 judged) [judge-m] | " in lines[0]
+    assert "(4 judged) [judge-m] | " in lines[-1]
+    assert all(line.endswith("left") or "not known yet" in line for line in lines)
     timings = json.loads((config.parent / "timings.json").read_text(encoding="utf-8"))
     assert set(timings) == {"answer:under", "judge:judge-m"}
 
-    shutil.rmtree(_only_run(tmp_path))  # run names have one-second resolution
+
+def test_run_last_running_average_matches_report(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    args = ["--config", str(config), "--questions", str(questions), "--model", "under"]
+
     assert main(["run", *args]) == 0
-    assert "speed not known yet" not in capsys.readouterr().err  # speeds from the first run
+    out = capsys.readouterr().out
+    last = [line for line in out.splitlines() if line.startswith("[4/4]")][0]
+    run = _only_run(tmp_path)
+    summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    assert f"average {summary['score']:.3f}" in last
+    assert f"std dev {summary['score_stdev']:.3f}" in last
+
+
+def test_run_passes_question_position_to_answer_and_judge_logs(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    args = ["--config", str(config), "--questions", str(questions), "--model", "under"]
+
+    assert main(["run", *args]) == 0
+    text = capsys.readouterr().err
+    assert "answer [3/4]" in text and "judge [3/4]" in text
+    assert "answer [1/1]" not in text and "judge [1/1]" not in text

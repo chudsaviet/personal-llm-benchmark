@@ -73,6 +73,7 @@ async def run_answers(
     limit: int | None = None,
     eta: Eta | None = None,
     parallelism: int = 1,
+    position: tuple[int, int] | None = None,
 ) -> AnswerStats:
     """Answer every question that has no finished answer yet.
 
@@ -81,7 +82,9 @@ async def run_answers(
     `reanswer_changed` is set. `limit` caps the number of model calls.
     At most ``parallelism`` questions are in flight at once (the endpoint's
     ``concurrency`` caps them too).
-    With ``eta``, each progress line ends with the estimated time left.
+    With ``eta``, each progress line ends with the estimated time left. ``position``
+    (question number, question count) replaces the counter in the progress lines, for a
+    caller that runs one question at a time.
     """
     if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
         raise ValueError("parallelism must be an integer >= 1")
@@ -125,7 +128,8 @@ async def run_answers(
         if eta is not None:
             eta.finish_call("answer", ok)
             outcome += f"; {eta.describe()}"
-        log.info("answer [%d/%d] %s (%s): %s", done, total, question.id, question.name, outcome)
+        shown = position if position is not None else (done, total)
+        log.info("answer [%d/%d] %s (%s): %s", *shown, question.id, question.name, outcome)
 
     semaphore = asyncio.Semaphore(parallelism)
 

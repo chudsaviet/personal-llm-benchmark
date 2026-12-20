@@ -170,3 +170,45 @@ def test_save_timings_never_raises(tmp_path, monkeypatch, caplog):
     eta.finish_call("answer")
     save_timings(tmp_path, eta)
     assert "could not save timings" in caplog.text
+
+
+def test_spanning_stage_keeps_one_plan_across_batches():
+    clock = Clock()
+    eta = Eta(clock)
+    eta.add_stage("answer", "m", 3, concurrency=1)
+    eta.begin_run("answer")
+    for _ in range(3):
+        eta.start("answer", 1)  # a later batch does not restart the plan
+        clock.now += 4
+        eta.add_busy("answer", 4)
+        eta.finish_call("answer")
+    assert eta.remaining_s() == (0.0, [])
+    assert eta.measured() == {"answer:m": 4.0}
+
+
+def test_spanning_stage_speed_is_time_spent_calling_not_elapsed_time():
+    clock = Clock()
+    eta = Eta(clock)
+    eta.add_stage("judge", "j", 2, concurrency=1)
+    eta.begin_run("judge")
+    clock.now += 100  # time spent elsewhere, such as answering
+    eta.start("judge", 1)
+    eta.add_busy("judge", 6)
+    eta.finish_call("judge")
+    seconds, unknown = eta.remaining_s()
+    assert unknown == [] and seconds == 6.0  # one call left at 6 s, not 100 s
+
+
+def test_skip_takes_planned_calls_off_the_plan():
+    clock = Clock()
+    eta = Eta(clock)
+    eta.add_stage("answer", "m", 2, concurrency=1)
+    eta.begin_run("answer")
+    eta.start("answer", 1)
+    eta.add_busy("answer", 10)
+    eta.finish_call("answer")
+    assert eta.remaining_s()[0] == 10.0  # one call left at 10 s
+    eta.skip("answer", 1)  # that one will not be made
+    assert eta.remaining_s() == (0.0, [])
+    eta.skip("answer", 5)  # never below zero
+    assert eta.remaining_s() == (0.0, [])

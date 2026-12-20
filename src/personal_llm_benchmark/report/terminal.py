@@ -60,6 +60,7 @@ def format_terminal(summary: Summary) -> str:
         lines.append(f"Coverage: all {summary.total_items} items judged")
     lines.append("")
     lines.append(f"Score:        {_num(summary.score)}")
+    lines.append(f"Std dev:      {_num(summary.score_stdev)}")
     lines.append(f"Failure rate: {_pct(summary.failure_rate)}")
     lines.append(f"Tokens:       {summary.total_tokens}")
     lines.append(f"Latency (mean s): {_num(summary.mean_latency_s, 1)}")

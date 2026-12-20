@@ -223,6 +223,7 @@ def format_html(summary: Summary) -> str:
     parts.append('<div class="numbers">')
     for label, value in (
         ("Score", _num(summary.score)),
+        ("Std dev", _num(summary.score_stdev)),
         ("Failure rate", _pct(summary.failure_rate)),
         ("Judge", summary.judge_label),
         ("Threshold", str(summary.threshold)),

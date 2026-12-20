@@ -16,7 +16,7 @@ says what it does, and [FORMAT.md](FORMAT.md) defines the question files.
 | Results        | One directory per run under `personal/runs/`, holding JSONL files.              |
 | Resume         | Each stage skips items it has already finished in that run directory.          |
 | Judge output   | Structured JSON (`reasoning`, `score`) via a JSON schema.                       |
-| Judge samples  | 3 judgments per answer by default, averaged. Configurable.                      |
+| Judge samples  | 1 judgment per answer by default; more are averaged. Configurable.              |
 | Prompting      | Plain chat: one user message, no system prompt unless a profile sets one.       |
 | Concurrency    | `asyncio` with a semaphore per endpoint, plus retries with backoff.             |
 | Reports        | Terminal summary, Markdown, HTML, and a cross-run `compare` command.            |
@@ -133,7 +133,7 @@ retry:
   environment variable that holds the key. At startup, `.env` in the working
   directory is loaded if present (it is already in `.gitignore`).
 - CLI flags override config values for one invocation, for example
-  `--model qwen-local`, `--judge big-hosted`, `--samples 1`,
+  `--model qwen-local`, `--judge big-hosted`, `--samples 3`,
   `--concurrency 4`, `--model-parallelism 2`, `--judge-parallelism 8`,
   `--tag coding`, `--limit 20`.
 - The effective configuration of a run, without secrets, is saved in the run
@@ -243,6 +243,8 @@ verdicts side by side.
   only when all of them have a current `ok` verdict; any other item is not
   judged.
 - **Score:** the mean of item scores (DESCRIPTION.md).
+- **Score standard deviation:** the population standard deviation of the item
+  scores, in the terminal, `report.md`, `report.html` and `summary.json`.
 - **Failure rate:** the share of items whose item score is below
   `failure_threshold`.
 - The same two numbers per tag and per source, plus item count, total
@@ -265,7 +267,19 @@ Outputs:
 
 ### run
 
-`run` does `answer`, `judge` and `report` in sequence with the same settings.
+`run` does `answer`, `judge` and `report` with the same settings, one question at a
+time. For each question (by id) it answers, then judges that answer's samples, then
+prints one progress line: the question's score, the running average and standard
+deviation over every judged item so far, the number of judged items, and the time left
+for the whole run. The summary behind those running numbers is built with the same code
+as `report`, so the last line matches the report. Each question reads only the records
+appended since the previous one (`LatestRecords` in `store.py`), not the whole run.
+
+Only one question is answered at a time, so answers are not in parallel across questions;
+only a question's judge samples run in parallel. The time-left estimate covers the whole
+run (answer and judge speeds are measured as time spent calling the model). Questions
+already answered or judged leave the plan. The per-call log lines show the question's
+number in the run.
 
 ### compare
 

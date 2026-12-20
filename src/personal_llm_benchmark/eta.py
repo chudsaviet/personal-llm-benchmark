@@ -43,12 +43,18 @@ class _Stage:
     calls: int = 0  # calls the stage started with
     done: int = 0
     failed: int = 0
+    # Spanning stages run in several batches over one command (run, one question at a
+    # time): they keep their plan and clock, and their speed is the time spent calling.
+    spanning: bool = False
+    busy_s: float = 0.0
 
     def _parallel(self) -> int:
         """Calls that actually run in parallel: no more than the stage has."""
         return max(1, min(self.concurrency, self.calls))
 
     def _measured(self) -> float | None:
+        if self.spanning:
+            return self.busy_s / self.done if self.done else None
         if self.started_at is None or self.last_finished_at is None or not self.done:
             return None
         elapsed = self.last_finished_at - self.started_at
@@ -95,9 +101,32 @@ class Eta:
             concurrency=max(concurrency, 1),
         )
 
+    def begin_run(self, name: str) -> None:
+        """The stage spans the whole command: its planned calls stay as the plan, and
+        later batches of it do not restart the plan (see ``start``)."""
+        stage = self._stages[name]
+        stage.spanning = True
+        stage.calls = stage.remaining
+        stage.started_at = self._clock()
+        stage.last_finished_at = None
+        stage.done = 0
+        stage.failed = 0
+        stage.busy_s = 0.0
+
+    def add_busy(self, name: str, seconds: float) -> None:
+        """Time a spanning stage spent in one batch of calls."""
+        self._stages[name].busy_s += max(seconds, 0.0)
+
+    def skip(self, name: str, calls: int) -> None:
+        """Planned calls that will not be made, such as answers already done."""
+        stage = self._stages[name]
+        stage.remaining = max(stage.remaining - max(calls, 0), 0)
+
     def start(self, name: str, calls: int) -> None:
         """The stage starts now with exactly ``calls`` calls to make."""
         stage = self._stages.get(name)
+        if stage is not None and stage.spanning:
+            return
         if stage is None:
             self.add_stage(name, model=name, calls=calls)
             stage = self._stages[name]

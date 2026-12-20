@@ -262,16 +262,17 @@ class _Mode:
     total: int = 0
     done: int = 0
     eta: Eta | None = None
+    position: tuple[int, int] | None = None  # (question number, question count), if given
 
     def progress(self, question: Question, sample: int, outcome: str, ok: bool = True) -> None:
         self.done += 1
         if self.eta is not None:
             self.eta.finish_call("judge", ok)
             outcome += f"; {self.eta.describe()}"
+        shown = self.position if self.position is not None else (self.done, self.total)
         log.info(
             "judge [%d/%d] %s (%s) sample %d: %s",
-            self.done,
-            self.total,
+            *shown,
             question.id,
             question.name,
             sample,
@@ -384,6 +385,7 @@ async def run_judgments(
     retry: RetryPolicy | None = None,
     eta: Eta | None = None,
     parallelism: int = 4,
+    position: tuple[int, int] | None = None,
 ) -> JudgeStats:
     """Judge every answered question ``samples`` times, skipping samples that already
     have an ok verdict for the current judge input (see ``verdict_is_current``).
@@ -425,7 +427,7 @@ async def run_judgments(
     verdicts = read_jsonl_latest(verdict_path, ("id", "sample"))
     judge_prompt = load_judge_prompt()
     judge_system = load_judge_system_prompt()
-    mode = _Mode(eta=eta)
+    mode = _Mode(eta=eta, position=position)
     stats = JudgeStats()
 
     pending = []

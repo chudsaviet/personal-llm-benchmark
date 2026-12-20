@@ -43,7 +43,7 @@ class Model:
 @dataclass(frozen=True)
 class Judge:
     model: str
-    samples: int = 3
+    samples: int = 1
     params: Mapping[str, Any] = field(default_factory=lambda: {"temperature": 1.0})
 
 
@@ -199,7 +199,7 @@ def _parse_judge(path: Path, value: Any, models: Mapping[str, Model]) -> Judge:
 
     return Judge(
         model=model,
-        samples=_integer(path, where, body, "samples", default=3, minimum=1),
+        samples=_integer(path, where, body, "samples", default=1, minimum=1),
         params=params,
     )
 

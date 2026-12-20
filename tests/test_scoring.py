@@ -10,6 +10,7 @@ from personal_llm_benchmark.scoring import (
     failure_rate,
     item_score,
     overall_score,
+    score_stdev,
     spread,
     summarize,
 )
@@ -51,6 +52,14 @@ def test_overall_score_is_mean_of_items():
     assert overall_score([0.2, 0.6, 0.7]) == pytest.approx(0.5)
     with pytest.raises(ValueError):
         overall_score([])
+
+
+def test_score_stdev_is_population_standard_deviation():
+    assert score_stdev([0.2, 0.4, 0.6, 0.8]) == pytest.approx(0.2236067977)
+    assert score_stdev([0.5, 0.5]) == 0.0
+    assert score_stdev([0.7]) == 0.0
+    with pytest.raises(ValueError):
+        score_stdev([])
 
 
 def test_failure_rate_counts_strictly_below_threshold():
@@ -102,6 +111,7 @@ def test_build_summary_per_tag_and_per_source_breakdown():
     assert summary.by_source["app-a"].item_count == 2
     assert summary.by_source["app-b"].item_count == 1
     assert summary.score == pytest.approx((0.8 + 0.2 + 0.5) / 3)
+    assert summary.score_stdev == pytest.approx(score_stdev([0.8, 0.2, 0.5]))
 
 
 def test_item_result_carries_samples_spread_and_texts():

@@ -89,6 +89,7 @@ def format_markdown(summary: Summary) -> str:
         f"- Judge: {_inline(summary.judge_label)}",
         f"- Failure threshold: {summary.threshold}",
         f"- Score: {_num(summary.score)}",
+        f"- Score standard deviation: {_num(summary.score_stdev)}",
         f"- Failure rate: {_pct(summary.failure_rate)}",
         f"- Items: {summary.judged_items} judged of {summary.total_items}",
         f"- Tokens: {summary.total_tokens}",

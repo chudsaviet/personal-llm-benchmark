@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import logging
 import sys
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -44,7 +45,12 @@ from personal_llm_benchmark.config import (
     load_dotenv_file,
 )
 from personal_llm_benchmark.eta import Eta, load_timings, save_timings, timings_key
-from personal_llm_benchmark.judge import JudgeStats, run_judgments
+from personal_llm_benchmark.judge import (
+    JudgeStats,
+    load_judge_prompt,
+    load_judge_system_prompt,
+    run_judgments,
+)
 from personal_llm_benchmark.questions import (
     DEFAULT_QUESTIONS_DIR,
     Question,
@@ -53,8 +59,14 @@ from personal_llm_benchmark.questions import (
 )
 from personal_llm_benchmark.report import format_terminal as format_summary
 from personal_llm_benchmark.report import write_reports
-from personal_llm_benchmark.scoring import Summary, summarize
-from personal_llm_benchmark.store import RunDir, read_json, read_jsonl_latest, run_name
+from personal_llm_benchmark.scoring import Summary, build_summary, run_info, summarize
+from personal_llm_benchmark.store import (
+    LatestRecords,
+    RunDir,
+    read_json,
+    read_jsonl_latest,
+    run_name,
+)
 
 EXIT_OK = 0
 EXIT_STAGE_ERROR = 1
@@ -83,7 +95,9 @@ def _common_options() -> argparse.ArgumentParser:
     )
     common.add_argument("--model", metavar="NAME", help="model under test (a name in models)")
     common.add_argument("--judge", metavar="NAME", help="judge model (a name in models)")
-    common.add_argument("--samples", type=int, metavar="N", help="judge samples per answer")
+    common.add_argument(
+        "--samples", type=int, metavar="N", help="judge verdicts per answer (default: 1)"
+    )
     common.add_argument(
         "--concurrency", type=int, metavar="N", help="in-flight requests per endpoint"
     )
@@ -366,6 +380,7 @@ async def _answer(
     reanswer_changed: bool,
     pool: ClientPool,
     eta: Eta | None = None,
+    position: tuple[int, int] | None = None,
 ) -> AnswerStats:
     model = config.models[model_name]
     return await run_answers(
@@ -377,6 +392,7 @@ async def _answer(
         reanswer_changed=reanswer_changed,
         eta=eta,
         parallelism=config.parallelism.model,
+        position=position,
     )
 
 
@@ -387,6 +403,7 @@ async def _judge(
     run: RunDir,
     pool: ClientPool,
     eta: Eta | None = None,
+    position: tuple[int, int] | None = None,
 ) -> JudgeStats:
     judge_model = config.models[config.judge.model]
     return await run_judgments(
@@ -399,6 +416,7 @@ async def _judge(
         retry=_retry_policy(config),
         eta=eta,
         parallelism=config.parallelism.judge,
+        position=position,
     )
 
 
@@ -471,7 +489,14 @@ def _report(run: RunDir, setup: Setup, samples_override: int | None = None) -> S
     return summary
 
 
-def _plan_eta(config_path: Path, setup: Setup, model_name: str | None, *, judging: bool) -> Eta:
+def _plan_eta(
+    config_path: Path,
+    setup: Setup,
+    model_name: str | None,
+    *,
+    judging: bool,
+    per_question: bool = False,
+) -> Eta:
     """An estimator for the stages a command runs, with speeds from earlier runs
     (``timings.json`` beside the config).
 
@@ -494,13 +519,15 @@ def _plan_eta(config_path: Path, setup: Setup, model_name: str | None, *, judgin
         )
 
     if model_name is not None:
-        add("answer", model_name, count, config.parallelism.model)
+        # Questions one at a time: one answer in flight at once.
+        add("answer", model_name, count, 1 if per_question else config.parallelism.model)
     if judging:
+        # Question by question, only one question's samples are in flight.
         add(
             "judge",
             config.judge.model,
             count * config.judge.samples,
-            config.parallelism.judge,
+            config.judge.samples if per_question else config.parallelism.judge,
         )
     return eta
 
@@ -571,30 +598,122 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _add_answer_stats(total: AnswerStats, part: AnswerStats) -> AnswerStats:
+    return AnswerStats(
+        ok=total.ok + part.ok,
+        skipped=total.skipped + part.skipped,
+        errors=total.errors + part.errors,
+    )
+
+
+def _add_judge_stats(total: JudgeStats, part: JudgeStats) -> JudgeStats:
+    return JudgeStats(
+        ok=total.ok + part.ok,
+        skipped=total.skipped + part.skipped,
+        errors=total.errors + part.errors,
+        changed=total.changed + part.changed,
+        json_schema_fallback=total.json_schema_fallback or part.json_schema_fallback,
+        system_message_fallback=total.system_message_fallback or part.system_message_fallback,
+    )
+
+
+def _question_line(
+    index: int, count: int, question: Question, summary: Summary, label: str, left: str
+) -> str:
+    """One progress line: this question's score, then the running average and standard
+    deviation over every judged item so far."""
+    item = next((item for item in summary.items if item.id == question.id), None)
+    if item is None:
+        this = "not judged"
+    else:
+        this = f"score {item.score:.3f}"
+    if summary.score is None:
+        running = "average n/a | std dev n/a"
+    else:
+        running = f"average {summary.score:.3f} | std dev {_num(summary.score_stdev)}"
+    return (
+        f"[{index}/{count}] {question.name}: {this} | {running} "
+        f"({summary.judged_items} judged) [{label}] | {left}"
+    )
+
+
+def _num(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.3f}"
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     setup = _load_setup(args)
     model_name = _model_under_test(setup.config, None)
     run = _create_run(args.config, setup, model_name)
     print(f"Run directory: {run.path}", flush=True)
-    eta = _plan_eta(args.config, setup, model_name, judging=True)
+    config = setup.config
+    ordered = sorted(setup.questions, key=lambda q: q.id)
+    samples = _expected_samples(run, config, None)
+    eta = _plan_eta(args.config, setup, model_name, judging=True, per_question=True)
+    eta.begin_run("answer")
+    eta.begin_run("judge")
+    # Each question reads only the records appended since the last one, not the whole run.
+    answers_log = LatestRecords(run.answers_path, "id")
+    verdicts_log = LatestRecords(run.judgments_path(config.judge.model), ("id", "sample"))
+    judge_prompt = load_judge_prompt()
+    judge_system = load_judge_system_prompt()
+    info = run_info(run)
 
     async def body(pool: ClientPool) -> tuple[AnswerStats, JudgeStats]:
-        answers = await _answer(
-            config=setup.config,
-            questions=setup.questions,
-            run=run,
-            model_name=model_name,
-            reanswer_changed=False,  # a new run has nothing to answer again
-            pool=pool,
-            eta=eta,
-        )
-        judged = await _judge(
-            config=setup.config, questions=setup.questions, run=run, pool=pool, eta=eta
-        )
-        return answers, judged
+        answer_total = AnswerStats()
+        judge_total = JudgeStats()
+        for index, question in enumerate(ordered, 1):
+            # One question at a time: answer it, judge it, then report the running numbers.
+            started = time.monotonic()
+            answered = await _answer(
+                config=config,
+                questions=[question],
+                run=run,
+                model_name=model_name,
+                reanswer_changed=False,  # a new run has nothing to answer again
+                pool=pool,
+                eta=eta,
+                position=(index, len(ordered)),
+            )
+            eta.add_busy("answer", time.monotonic() - started)
+            # Planned answers not made (already done, or failed before a call) leave the plan.
+            eta.skip("answer", 1 - (answered.ok + answered.errors))
+
+            started = time.monotonic()
+            judged = await _judge(
+                config=config,
+                questions=[question],
+                run=run,
+                pool=pool,
+                eta=eta,
+                position=(index, len(ordered)),
+            )
+            eta.add_busy("judge", time.monotonic() - started)
+            eta.skip("judge", config.judge.samples - (judged.ok + judged.errors))
+
+            answer_total = _add_answer_stats(answer_total, answered)
+            judge_total = _add_judge_stats(judge_total, judged)
+            summary = build_summary(
+                run=info,
+                judge_label=config.judge.model,
+                threshold=config.scoring.failure_threshold,
+                questions=setup.questions,
+                answers=answers_log.refresh(),
+                verdicts=verdicts_log.refresh(),
+                samples=samples,
+                judge_prompt=judge_prompt,
+                judge_system=judge_system,
+            )
+            print(
+                _question_line(
+                    index, len(ordered), question, summary, config.judge.model, eta.describe()
+                ),
+                flush=True,
+            )
+        return answer_total, judge_total
 
     try:
-        answer_stats, judge_stats = asyncio.run(_with_pool(setup.config, body))
+        answer_stats, judge_stats = asyncio.run(_with_pool(config, body))
     finally:
         save_timings(Path(args.config).parent, eta)
     _print_answer(answer_stats)
