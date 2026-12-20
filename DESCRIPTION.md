@@ -11,8 +11,8 @@ questions taken from your own conversations in LLM apps, not a public dataset.
   question.
 - **Models under test:**
   - A local model served by **llama.cpp** through its OpenAI-compatible API.
-  - **Claude** models through the Anthropic API. The default is **Haiku**.
-- **Judge:** a frontier Anthropic model, called through the Anthropic API,
+  - Hosted models, called through their providers' APIs.
+- **Judge:** any strong frontier model, called through its provider's API,
   scores each answer against its reference.
 
 ## Privacy
@@ -26,7 +26,7 @@ verdicts, logs, and any other file that could hold personal content.
 ## How it works
 
 1. Load the extracted question and reference-answer pairs from `personal/`.
-2. Send each question to the model under test (llama.cpp or Claude).
+2. Send each question to the model under test (local or hosted).
 3. Give the judge the question, the reference answer and the candidate's
    answer.
 4. The judge scores the candidate's answer with a floating-point (`f64`)
