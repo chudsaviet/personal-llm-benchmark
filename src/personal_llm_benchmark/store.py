@@ -1,0 +1,157 @@
+"""Run directories, the run.json manifest, append-only JSONL files and resume reads."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MANIFEST_NAME = "run.json"
+_TAIL_CHUNK = 4096
+
+
+def sha256_text(text: str) -> str:
+    """Hex SHA-256 digest of the UTF-8 encoding of ``text``."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def run_name(model_name: str, now: datetime | None = None) -> str:
+    """Name of a new run directory: ``<UTC timestamp YYYY-MM-DDTHHMMSS>-<model name>``."""
+    if not model_name or "/" in model_name or "\\" in model_name or model_name in (".", ".."):
+        raise ValueError(f"unusable model name for a run directory: {model_name!r}")
+    moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
+    return f"{moment.strftime('%Y-%m-%dT%H%M%S')}-{model_name}"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to a temporary file beside ``path``, then rename it over ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+class RunDir:
+    """One run directory under ``personal/runs/``."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def answers_path(self) -> Path:
+        return self._path / "answers.jsonl"
+
+    def judgments_path(self, label: str) -> Path:
+        """Verdicts of the judge configured as ``label``."""
+        if not label or "/" in label or "\\" in label or label in (".", ".."):
+            raise ValueError(f"unusable judge label: {label!r}")
+        return self._path / "judgments" / label / "verdicts.jsonl"
+
+    @classmethod
+    def create(cls, root: Path, name: str, manifest: dict[str, Any]) -> RunDir:
+        """Create ``root/name`` with its manifest. Refuses if the directory already exists."""
+        path = Path(root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.mkdir()  # raises FileExistsError if the run is already there
+        run = cls(path)
+        run.write_manifest(manifest)
+        return run
+
+    @classmethod
+    def open(cls, path: Path) -> RunDir:
+        """Open an existing run directory. Raises FileNotFoundError without ``run.json``."""
+        path = Path(path)
+        if not (path / MANIFEST_NAME).is_file():
+            raise FileNotFoundError(f"not a run directory (no {MANIFEST_NAME}): {path}")
+        return cls(path)
+
+    def read_manifest(self) -> dict[str, Any]:
+        return json.loads((self._path / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+    def write_manifest(self, manifest: dict[str, Any]) -> None:
+        text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+        _atomic_write_text(self._path / MANIFEST_NAME, text)
+
+
+def _drop_partial_tail(handle: Any) -> None:
+    """Truncate an unterminated last line, left by a crash mid-write, before appending.
+
+    Reads never see that line as a record, but appending after it would glue the new
+    record onto the broken one and turn it into corruption in the middle of the file.
+    """
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    if size == 0:
+        return
+    handle.seek(-1, os.SEEK_END)
+    if handle.read(1) == b"\n":
+        return
+    end = size
+    while True:
+        start = max(0, end - _TAIL_CHUNK)
+        handle.seek(start)
+        chunk = handle.read(end - start)
+        newline = chunk.rfind(b"\n")
+        if newline != -1:
+            cut = start + newline + 1
+            break
+        if start == 0:
+            cut = 0
+            break
+        end = start
+    handle.truncate(cut)
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    """Append one record as one complete line, then flush it to disk."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(path, "a+b") as handle:
+        _drop_partial_tail(handle)
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def read_jsonl_latest(path: Path, key: str | tuple[str, ...]) -> dict[Any, dict[str, Any]]:
+    """Map each key to its last record in ``path``.
+
+    ``key`` names one field, or a tuple of fields for a compound key. A missing file
+    gives ``{}``. A broken last line (a crash mid-write) is skipped; a broken line
+    anywhere else raises ValueError. Error messages carry line numbers, never content.
+    """
+    path = Path(path)
+    if not path.exists():
+        return {}
+    keys = (key,) if isinstance(key, str) else key
+    text = path.read_text(encoding="utf-8")
+    # Every record is written with its newline, so text after the last newline is partial.
+    lines = text.split("\n")[:-1]
+    last_index = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
+
+    latest: dict[Any, dict[str, Any]] = {}
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            if index == last_index:
+                break
+            raise ValueError(f"{path}: corrupted record on line {index + 1}") from None
+        if not isinstance(record, dict) or any(name not in record for name in keys):
+            raise ValueError(f"{path}: record on line {index + 1} lacks key {keys!r}")
+        value = record[keys[0]] if isinstance(key, str) else tuple(record[k] for k in keys)
+        latest[value] = record
+    return latest

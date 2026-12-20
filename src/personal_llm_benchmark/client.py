@@ -1,0 +1,139 @@
+"""Async client for OpenAI-compatible chat endpoints: concurrency, retries, reasoning split."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+import httpx2
+import openai
+from openai import AsyncOpenAI
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """``attempts`` is the total number of tries, including the first."""
+
+    attempts: int = 5
+    initial_delay_s: float = 2
+    max_delay_s: float = 60
+
+
+class ClientError(Exception):
+    """A request failed for good: a non-retryable error, or retries ran out.
+
+    The message never includes prompt or answer text.
+    """
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    answer: str
+    reasoning: str | None
+    usage: dict[str, int]
+    latency_s: float
+    served_model: str | None
+
+
+def _to_result(response: Any, latency_s: float) -> ChatResult:
+    message = response.choices[0].message
+    content = message.content or ""
+    reasoning_field = getattr(message, "reasoning_content", None)
+    if reasoning_field is not None:
+        answer, reasoning = content.strip(), reasoning_field
+    else:
+        blocks = _THINK_RE.findall(content)
+        answer = _THINK_RE.sub("", content).strip()
+        reasoning = "\n\n".join(block.strip() for block in blocks) if blocks else None
+
+    usage: dict[str, int] = {}
+    if response.usage is not None:
+        for name in _USAGE_FIELDS:
+            value = getattr(response.usage, name, None)
+            if value is not None:
+                usage[name] = value
+    return ChatResult(
+        answer=answer,
+        reasoning=reasoning,
+        usage=usage,
+        latency_s=latency_s,
+        served_model=response.model,
+    )
+
+
+class ChatClient:
+    """Chat Completions against one endpoint, with at most ``concurrency`` requests in flight."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None,
+        concurrency: int,
+        retry: RetryPolicy,
+        timeout_s: float,
+        *,
+        http_client: httpx2.AsyncClient | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
+        if retry.attempts < 1:
+            raise ValueError("retry.attempts must be at least 1")
+        self._retry = retry
+        self._sleep = sleep
+        self._semaphore = asyncio.Semaphore(concurrency)
+        # Local servers need no key, but the SDK insists on one.
+        self._client = AsyncOpenAI(
+            base_url=base_url,
+            api_key=api_key or "not-needed",
+            max_retries=0,  # retries are ours, so they are counted and backed off here
+            timeout=timeout_s,
+            http_client=http_client,
+        )
+
+    def _backoff(self, attempt: int) -> float:
+        """Delay after the ``attempt``-th failed try (0-based), with jitter in [0.5, 1.0]."""
+        policy = self._retry
+        capped = min(policy.max_delay_s, policy.initial_delay_s * 2**attempt)
+        return capped * random.uniform(0.5, 1.0)
+
+    async def chat(
+        self,
+        *,
+        model: str,
+        messages: list[dict],
+        params: dict[str, Any],
+    ) -> ChatResult:
+        async with self._semaphore:
+            attempts = self._retry.attempts
+            failure = "no attempt made"
+            for attempt in range(attempts):
+                start = time.perf_counter()
+                try:
+                    response = await self._client.chat.completions.create(
+                        model=model, messages=messages, **params
+                    )
+                except (openai.APITimeoutError, openai.APIConnectionError) as exc:
+                    failure = f"{type(exc).__name__}"
+                except openai.APIStatusError as exc:
+                    if exc.status_code != 429 and exc.status_code < 500:
+                        raise ClientError(
+                            f"model {model}: HTTP {exc.status_code}, not retried"
+                        ) from None
+                    failure = f"HTTP {exc.status_code}"
+                else:
+                    return _to_result(response, time.perf_counter() - start)
+                if attempt + 1 < attempts:
+                    await self._sleep(self._backoff(attempt))
+            raise ClientError(f"model {model}: gave up after {attempts} attempts ({failure})")
+
+    async def aclose(self) -> None:
+        await self._client.close()
