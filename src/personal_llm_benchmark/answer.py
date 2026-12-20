@@ -122,13 +122,16 @@ async def run_answers(
     if total and position is not None:
         # A caller that runs one question at a time: say where this one is in the run.
         index, count = position
+        # ids and names are allowed at INFO (ARCHITECTURE.md, Privacy); question text is not.
+        names = ", ".join(f"{q.id} ({q.name})" for q, _ in pending)
         log.info(
-            "answer [%d/%d]: asking %d question(s), %d already done, %d left",
+            "answer [%d/%d]: asking %d question(s), %d already done, %d left: %s",
             index,
             count,
             total,
             stats.skipped,
             count - index,
+            names,
         )
     elif total:
         log.info("answer: asking %d question(s), %d already done", total, stats.skipped)
