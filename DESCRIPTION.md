@@ -9,7 +9,9 @@ questions taken from your own conversations in LLM apps, not a public dataset.
   with the answer that was given there. The answer is the reference for that
   question. The file format is described in [FORMAT.md](FORMAT.md).
 - **Models under test:**
-  - A local model served by **llama.cpp**.
+  - A local model served by **llama.cpp**. This is the main target: the
+    benchmark is built to test llama.cpp models through their API. Other
+    OpenAI-compatible APIs are supported too.
   - Hosted models from LLM providers.
 - **Judge:** any strong frontier model scores each answer against its
   reference.

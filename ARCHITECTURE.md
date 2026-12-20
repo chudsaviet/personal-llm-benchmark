@@ -9,7 +9,7 @@ says what it does, and [FORMAT.md](FORMAT.md) defines the question files.
 |----------------|---------------------------------------------------------------------------------|
 | Language       | Python 3, latest stable release (`requires-python` in `pyproject.toml`).        |
 | Scores         | Python `float` (IEEE 754 double, `f64`), strictly between 0.0 and 1.0.          |
-| Model APIs     | OpenAI-compatible Chat Completions only, for llama.cpp and hosted providers.    |
+| Model APIs     | Chat Completions over OpenAI-compatible APIs: mainly llama.cpp, others too.     |
 | Configuration  | One YAML file, `personal/config.yaml`, with CLI flags to override it.           |
 | Secrets        | API keys come from environment variables, optionally loaded from `.env`.        |
 | Pipeline       | Separate stages: `answer`, `judge`, `report`. `run` does all three.             |
