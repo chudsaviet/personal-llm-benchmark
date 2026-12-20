@@ -13,7 +13,7 @@ one tells you how it does on yours.
 ## Status
 
 Early stage. There's no code yet, only the design in
-[DESCRIPTION.md](DESCRIPTION.md).
+[DESCRIPTION.md](DESCRIPTION.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## How it works
 

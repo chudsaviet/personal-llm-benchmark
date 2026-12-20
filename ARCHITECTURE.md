@@ -1,0 +1,315 @@
+# Architecture
+
+This document describes how the benchmark is built. [DESCRIPTION.md](DESCRIPTION.md)
+says what it does, and [FORMAT.md](FORMAT.md) defines the question files.
+
+## Decisions at a glance
+
+| Topic          | Decision                                                                        |
+|----------------|---------------------------------------------------------------------------------|
+| Language       | Python 3, latest stable release (`requires-python` in `pyproject.toml`).        |
+| Scores         | Python `float` (IEEE 754 double, `f64`), strictly between 0.0 and 1.0.          |
+| Model APIs     | OpenAI-compatible Chat Completions only, for llama.cpp and hosted providers.    |
+| Configuration  | One YAML file, `personal/config.yaml`, with CLI flags to override it.           |
+| Secrets        | API keys come from environment variables, optionally loaded from `.env`.        |
+| Pipeline       | Separate stages: `answer`, `judge`, `report`. `run` does all three.             |
+| Results        | One directory per run under `personal/runs/`, holding JSONL files.              |
+| Resume         | Each stage skips items it has already finished in that run directory.          |
+| Judge output   | Structured JSON (`reasoning`, `score`) via a JSON schema.                       |
+| Judge samples  | 3 judgments per answer by default, averaged. Configurable.                      |
+| Prompting      | Plain chat: one user message, no system prompt unless a profile sets one.       |
+| Concurrency    | `asyncio` with a semaphore per endpoint, plus retries with backoff.             |
+| Reports        | Terminal summary, Markdown, HTML, and a cross-run `compare` command.            |
+| Tooling        | uv, ruff, pytest. `src/` layout, `personal-llm-benchmark` command.              |
+
+## Data flow
+
+```
+personal/questions/*.yaml
+        │  load + validate (questions.py)
+        ▼
+   ┌──────────┐   model under test    personal/runs/<run>/answers.jsonl
+   │  answer  │ ───────────────────▶
+   └──────────┘
+        │
+        ▼
+   ┌──────────┐   judge model × N     personal/runs/<run>/judgments/<judge>/verdicts.jsonl
+   │  judge   │ ───────────────────▶
+   └──────────┘
+        │
+        ▼
+   ┌──────────┐                       terminal, report.md, report.html, summary.json
+   │  report  │ ───────────────────▶
+   └──────────┘
+```
+
+Each stage reads only files: the question files and the output of the stage
+before it. A stage can therefore be re-run on its own: the same answers can be
+judged by a different judge, or the same verdicts reported again, without
+calling the model under test.
+
+## Repository layout
+
+```
+src/personal_llm_benchmark/
+  __init__.py
+  cli.py            argparse entry point: answer, judge, report, run, compare, fill-ids
+  config.py         load and validate config.yaml, apply CLI overrides
+  questions.py      load and validate question files (FORMAT.md)
+  client.py         async OpenAI-compatible client: semaphore, retries, timeouts
+  answer.py         answer stage
+  judge.py          judge stage: prompt, schema, validation, sampling
+  scoring.py        pure functions: per-item score, overall score, failure rate, breakdowns
+  store.py          run directories, JSONL append/read, manifests, resume bookkeeping
+  report/
+    terminal.py     console summary
+    markdown.py     report.md
+    html.py         self-contained report.html
+    compare.py      several runs side by side
+  prompts/
+    judge.md        judge instructions, versioned with the code
+tests/
+prompts/extract.md  extraction instructions for people (not loaded at runtime)
+scripts/fill_ids.py kept as is; the `fill-ids` command calls the same code
+```
+
+The judge prompt ships inside the package, so it is found however the
+package is installed. `prompts/extract.md` stays at the top level, because
+people paste it into an LLM app by hand.
+
+## Configuration
+
+`personal/config.yaml` lives in `personal/`, so git ignores it with the rest of
+the personal data. It holds named endpoints and models, and the defaults for
+each stage:
+
+```yaml
+schema_version: 1
+
+endpoints:
+  local:
+    base_url: http://localhost:8080/v1
+    api_key_env: null          # llama.cpp needs no key
+    concurrency: 1
+  provider-a:
+    base_url: https://api.provider-a.example/v1
+    api_key_env: PROVIDER_A_API_KEY
+    concurrency: 8
+
+models:
+  qwen-local:
+    endpoint: local
+    model: qwen3-32b-q4        # name sent in the request
+    system_prompt: null        # plain chat by default
+    params: {temperature: 0.7, max_tokens: 4096}
+  big-hosted:
+    endpoint: provider-a
+    model: provider-a-large
+    params: {max_tokens: 4096}
+
+judge:
+  model: big-hosted            # any entry from `models`
+  samples: 3
+  params: {temperature: 1.0}   # > 0, so samples can differ
+
+scoring:
+  failure_threshold: 0.3
+
+retry:
+  attempts: 5
+  initial_delay_s: 2
+  max_delay_s: 60
+  timeout_s: 600
+```
+
+- The file is parsed with `yaml.safe_load` and validated strictly, as the
+  question files are: unknown keys are an error.
+- API keys are never written to the config. `api_key_env` names the
+  environment variable that holds the key. At startup, `.env` in the working
+  directory is loaded if present (it is already in `.gitignore`).
+- CLI flags override config values for one invocation, for example
+  `--model qwen-local`, `--judge big-hosted`, `--samples 1`,
+  `--concurrency 4`, `--tag coding`, `--limit 20`.
+- The effective configuration of a run, without secrets, is saved in the run
+  directory, so every result can be traced back to its settings.
+
+## Model client
+
+`client.py` wraps the `openai` Python SDK's `AsyncOpenAI`, pointed at each
+endpoint's `base_url`. It is the only module that does network I/O.
+
+- **One semaphore per endpoint**, sized by `concurrency`. A local llama.cpp
+  server usually gets 1; hosted APIs get more. The answer and judge stages
+  share the limit if they use the same endpoint.
+- **Retries** with exponential backoff and jitter on timeouts, connection
+  errors, HTTP 429 and 5xx. Other 4xx errors fail at once.
+- **Reasoning output:** when a server returns thinking text separately (such
+  as llama.cpp's `reasoning_content`) or inline in `<think>` tags, the client
+  splits it from the final answer. Both are stored; only the final answer is
+  judged.
+- Every call returns the text, the token usage the server reported, the
+  latency and the model name the server echoed back.
+
+## Stages
+
+### answer
+
+For each question, in order of its `id`:
+
+1. Build the messages: an optional system prompt from the model profile, then
+   one user message holding `context` (if present), a blank line, and
+   `question`.
+2. Call the model under test.
+3. Append one record to `answers.jsonl`.
+
+```json
+{"id": "…", "question_sha256": "…", "status": "ok", "answer": "…",
+ "reasoning": "…", "usage": {"prompt_tokens": 120, "completion_tokens": 512},
+ "latency_s": 14.2, "served_model": "…", "finished_at": "2026-12-19T20:15:03Z"}
+```
+
+`question_sha256` is a hash of the text the model was given. On error, the
+record has `"status": "error"` and an error message instead of the answer.
+
+### judge
+
+For each successful answer, the judge is called `samples` times. Each call
+gets the judge prompt (`prompts/judge.md`) with `context`, `question`, the
+reference `answer`, `judge_notes` and the candidate's answer, as FORMAT.md
+describes. The reference is a strong guide, not ground truth.
+
+The response must match this schema, requested through
+`response_format: {"type": "json_schema", ...}`:
+
+```json
+{"reasoning": "string", "score": "number"}
+```
+
+- `score` must be a finite number with `0.0 < score < 1.0`. Anything else,
+  or output that isn't valid JSON for the schema, counts as a failed attempt
+  and is retried within the retry budget.
+- If an endpoint rejects `json_schema`, the judge falls back to asking for
+  the same JSON in plain text and parsing the first JSON object in the reply.
+- Each sample is one line in `verdicts.jsonl`, keyed by `(id, sample)`:
+
+```json
+{"id": "…", "sample": 0, "answer_sha256": "…", "status": "ok",
+ "score": 0.72, "reasoning": "…", "usage": {…}, "finished_at": "…"}
+```
+
+Verdicts go under `judgments/<judge-label>/`, where the label is the judge
+model's config name. Judging one run with two judges keeps both sets of
+verdicts side by side.
+
+### report
+
+`report` reads the answers and one set of verdicts and computes:
+
+- **Item score:** the mean of that item's sample scores. Every sample is in
+  (0, 1), so the mean is too.
+- **Score:** the mean of item scores (DESCRIPTION.md).
+- **Failure rate:** the share of items whose item score is below
+  `failure_threshold`.
+- The same two numbers per tag and per source, plus item count, total
+  tokens and latency.
+- The spread between an item's samples, to show where the judge is unsure.
+
+All scoring lives in `scoring.py` as pure functions, so it is easy to test.
+
+Outputs:
+
+- **Terminal:** the overall numbers, a per-tag and per-source table, and the
+  lowest-scoring items by `name`.
+- **`report.md`:** the same, plus each low-scoring item with its question,
+  the reference, the candidate's answer and the judge's reasoning.
+- **`report.html`:** one self-contained file (inline CSS and JS, no network
+  requests) with a sortable, filterable table of every item that expands to
+  show the full texts.
+- **`summary.json`:** the numbers in machine-readable form, used by
+  `compare`.
+
+### run
+
+`run` does `answer`, `judge` and `report` in sequence with the same settings.
+
+### compare
+
+`personal-llm-benchmark compare RUN [RUN ...]` reads each run's
+`summary.json` and prints (and optionally writes as Markdown or HTML) the
+runs side by side: overall score, failure rate, and per-tag scores. It compares only the items all runs share,
+and says how many that is, so runs over different question sets aren't
+compared unfairly.
+
+## Run directories
+
+```
+personal/runs/2026-12-19T201500-qwen-local/
+  run.json                     manifest: config snapshot, program version, judge prompt hash,
+                               question file hashes, item ids, start time
+  answers.jsonl
+  judgments/
+    big-hosted/
+      judge.json               judge config snapshot and prompt hash
+      verdicts.jsonl
+  summary.json
+  report.md
+  report.html
+```
+
+- A new run gets a new directory named `<UTC timestamp>-<model name>`.
+  `--run DIR` points a stage at an existing run instead.
+- JSONL files are only ever appended to, one complete line per write and
+  flushed at once, so a crash loses at most the request in flight.
+
+## Resume
+
+Running a stage again on the same run directory continues where it stopped:
+
+- `answer` skips items that already have an `ok` record. Items whose last
+  record is an `error` are tried again.
+- `judge` skips `(id, sample)` pairs that already have an `ok` verdict. Raising
+  `samples` later only adds the missing samples.
+- When reading, the last record for a key wins.
+- If a question's text changed since it was answered (its hash no longer
+  matches), the stage stops and says so, rather than mixing old and new
+  versions. `--reanswer-changed` answers those items again.
+- `report` works on incomplete runs too, but shows the coverage (for example
+  "182 of 200 items judged") and marks the result as incomplete.
+
+## Privacy
+
+- Every file the program writes goes under `personal/`, which git ignores.
+- Nothing is sent anywhere except the configured endpoints.
+- Logs go to stderr and contain item ids and names, never question or
+  answer text, unless `--verbose` is given.
+- The HTML report loads nothing from the network.
+- Tests use made-up data only.
+
+## Dependencies
+
+- `pyyaml`: question and config files.
+- `openai`: the async OpenAI-compatible client.
+- `python-dotenv`: loading `.env`.
+
+Everything else uses the standard library: `argparse`, `asyncio`, `json`,
+`hashlib`, `string.Template` and `html` for the reports.
+
+## Development and testing
+
+- **uv** manages the environment and the lockfile (`uv.lock`, committed).
+- **ruff** for linting and formatting.
+- **pytest** for tests, with `pytest-asyncio`.
+- Network calls are tested without a real server: the `openai` client gets an
+  `httpx.MockTransport` that plays the part of an OpenAI-compatible endpoint,
+  including slow responses, 429s, invalid judge JSON and out-of-range scores.
+- `scoring.py`, `questions.py` and `config.py` get plain unit tests.
+- An end-to-end test runs `personal-llm-benchmark run` against the mock endpoint on a temporary
+  directory and checks the run directory it produces.
+
+## Out of scope for now
+
+- Multi-turn conversations: only the last question of a chat, with `context`
+  summarising what came before.
+- Questions with images or files.
+- Native provider APIs beyond the OpenAI-compatible one.
+- A cache of answers shared across runs.
