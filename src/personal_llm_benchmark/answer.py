@@ -178,6 +178,28 @@ async def run_answers(
             stats.errors += 1
             progress(question, f"failed: {exc}", ok=False)
             return
+        if result.finish_reason == "length":
+            # max_tokens ran out, often inside the model's reasoning, so the reply is
+            # cut short or empty. Record it as an error: it is not judged or scored, and
+            # a later run answers the question again.
+            message = (
+                "reply cut off at max_tokens (finish_reason=length); "
+                "raise max_tokens for this model"
+            )
+            append_jsonl(
+                run.answers_path,
+                {
+                    "id": question.id,
+                    "question_sha256": current_hash,
+                    "status": "error",
+                    "error": message,
+                    "usage": result.usage,
+                    "finished_at": _now_utc(),
+                },
+            )
+            stats.errors += 1
+            progress(question, f"failed: {message}", ok=False)
+            return
         record: dict[str, Any] = {
             "id": question.id,
             "question_sha256": current_hash,

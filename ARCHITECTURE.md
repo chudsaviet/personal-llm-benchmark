@@ -181,6 +181,11 @@ For each question, in a new random order each run (`ask_order`):
 `question_sha256` is a hash of the text the model was given. On error, the
 record has `"status": "error"` and an error message instead of the answer.
 
+A reply that stops because `max_tokens` ran out (`finish_reason` is `"length"`,
+often with an empty answer after long reasoning) is also an error record, with
+the usage and no answer. It is not judged, and the next run asks the question
+again.
+
 ### judge
 
 For each successful answer to the current question text, the judge is called

@@ -27,6 +27,7 @@ def chat_completion(
     reasoning_content: str | None = None,
     usage: bool = True,
     model: str = "fake-served-model",
+    finish_reason: str = "stop",
 ) -> dict[str, Any]:
     """A well-formed chat completion body."""
     message: dict[str, Any] = {"role": "assistant", "content": content}
@@ -37,7 +38,7 @@ def chat_completion(
         "object": "chat.completion",
         "created": 0,
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
     }
     if usage:
         body["usage"] = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}

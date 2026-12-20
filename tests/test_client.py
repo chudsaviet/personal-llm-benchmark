@@ -47,6 +47,7 @@ async def test_success_returns_answer_usage_and_served_model():
     assert result.reasoning is None
     assert result.usage == {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
     assert result.served_model == "served-x"
+    assert result.finish_reason == "stop"
     assert result.latency_s >= 0
     assert sleeps == []
     sent = endpoint.requests[0]

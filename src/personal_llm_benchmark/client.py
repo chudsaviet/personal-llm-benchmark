@@ -58,6 +58,8 @@ class ChatResult:
     usage: dict[str, int]
     latency_s: float
     served_model: str | None
+    # "stop" for a finished reply, "length" when max_tokens ran out first.
+    finish_reason: str | None = None
 
 
 def _request_kwargs(params: dict[str, Any]) -> dict[str, Any]:
@@ -99,6 +101,7 @@ def _to_result(response: Any, latency_s: float) -> ChatResult:
         usage=usage,
         latency_s=latency_s,
         served_model=response.model,
+        finish_reason=response.choices[0].finish_reason,
     )
 
 

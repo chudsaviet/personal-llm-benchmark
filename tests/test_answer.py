@@ -139,6 +139,38 @@ async def test_error_record_is_retried_on_next_run(run):
     assert answers(run)["a"]["answer"] == "Now fine."
 
 
+async def test_truncated_reply_is_an_error_and_is_asked_again(run):
+    questions = [make_question("a")]
+    # max_tokens ran out inside the reasoning: empty answer, finish_reason "length".
+    cut = FakeEndpoint(
+        script=[
+            (200, chat_completion("", reasoning_content="Still thinking.", finish_reason="length"))
+        ]
+    )
+    client = make_client(cut)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.errors) == (0, 1)
+    record = answers(run)["a"]
+    assert record["status"] == "error"
+    assert "max_tokens" in record["error"]
+    assert "answer" not in record
+    assert "Still thinking." not in json.dumps(record)
+
+    working = FakeEndpoint(script=[(200, chat_completion("Done."))])
+    client = make_client(working)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.errors) == (1, 0)
+    assert answers(run)["a"]["answer"] == "Done."
+
+
 async def test_changed_question_raises_and_writes_nothing(run):
     original = [make_question("a"), make_question("b")]
     endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion("Old.")))
