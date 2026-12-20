@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -305,6 +305,7 @@ async def run_judgments(
     samples: int | None = None,
     retry: RetryPolicy | None = None,
     eta: Eta | None = None,
+    parallelism: int = 4,
 ) -> JudgeStats:
     """Judge every answered question ``samples`` times, skipping samples that already
     have an ok verdict for the current judge input (see ``verdict_is_current``).
@@ -314,8 +315,11 @@ async def run_judgments(
     so ``report`` knows how many verdicts each item needs. Only answers whose last
     record is ``ok`` are judged, and only when they answered the current question
     text; the others are counted in ``changed``. With ``eta``, each progress line
-    ends with the estimated time left.
+    ends with the estimated time left. At most ``parallelism`` samples are judged at
+    once (the endpoint's ``concurrency`` caps them too).
     """
+    if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
+        raise ValueError("parallelism must be an integer >= 1")
     retry = RetryPolicy() if retry is None else retry
     total = judge.samples if samples is None else samples
     if isinstance(total, bool) or not isinstance(total, int) or total < 1:
@@ -386,7 +390,13 @@ async def run_judgments(
         eta.start("judge", mode.total)
     if pending:
         log.info("judge %s: %d call(s) to make, %d already done", label, mode.total, stats.skipped)
-    outcomes = await asyncio.gather(*pending)
+    semaphore = asyncio.Semaphore(parallelism)
+
+    async def limited(item: Awaitable[str]) -> str:
+        async with semaphore:
+            return await item
+
+    outcomes = await asyncio.gather(*(limited(item) for item in pending))
     stats.ok = outcomes.count("ok")
     stats.errors = outcomes.count("error")
     stats.json_schema_fallback = mode.fallback

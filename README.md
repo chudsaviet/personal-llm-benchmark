@@ -100,7 +100,10 @@ Completions API, so the benchmark talks to it directly.
    ```
 
 Useful options: `--tag coding` to limit questions by tag, `--limit 20` to try
-a few first, and `--samples 1` for a cheaper judge (`report` then expects as
+a few first, `--model-parallelism N` and `--judge-parallelism N` for how many
+requests the model under test (default 1) and the judge (default 4) get at once
+(also `parallelism: {model: 1, judge: 4}` in the config; each endpoint's
+`concurrency` still caps them), and `--samples 1` for a cheaper judge (`report` then expects as
 many verdicts per item as the run was last judged with).
 Each stage can also run
 alone (`answer`, `judge`, `report`), on a new run or on an existing one with

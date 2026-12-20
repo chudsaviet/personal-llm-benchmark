@@ -111,6 +111,8 @@ def test_minimal_config_uses_defaults(tmp_path):
     assert config.endpoints["local"].api_key_env is None
     assert config.models["qwen-local"].params == {}
     assert config.scoring.failure_threshold == 0.3
+    assert config.parallelism.model == 1
+    assert config.parallelism.judge == 4
     assert config.retry.attempts == 5
 
 
@@ -319,6 +321,37 @@ def config(tmp_path):
     return load_config(write(tmp_path, VALID))
 
 
+def test_parallelism_section_is_read(tmp_path):
+    config = load_config(write(tmp_path, MINIMAL + "parallelism:\n  model: 2\n  judge: 8\n"))
+    assert (config.parallelism.model, config.parallelism.judge) == (2, 8)
+
+
+def test_parallelism_defaults_fill_missing_keys(tmp_path):
+    config = load_config(write(tmp_path, MINIMAL + "parallelism:\n  judge: 2\n"))
+    assert (config.parallelism.model, config.parallelism.judge) == (1, 2)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("model: 0", "parallelism: model must be an integer >= 1"),
+        ("judge: true", "parallelism: judge must be an integer >= 1"),
+        ("answer: 2", "parallelism: unknown key"),
+    ],
+)
+def test_bad_parallelism_is_rejected(tmp_path, body, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, MINIMAL + f"parallelism:\n  {body}\n"))
+
+
+def test_parallelism_overrides(config):
+    updated = apply_overrides(config, model_parallelism=3, judge_parallelism=6)
+    assert (updated.parallelism.model, updated.parallelism.judge) == (3, 6)
+    assert (config.parallelism.model, config.parallelism.judge) == (1, 4)
+    only_judge = apply_overrides(config, judge_parallelism=2)
+    assert (only_judge.parallelism.model, only_judge.parallelism.judge) == (1, 2)
+
+
 def test_no_overrides_returns_equal_config(config):
     assert apply_overrides(config) == config
 
@@ -374,6 +407,8 @@ def test_run_options_are_kept_when_not_overridden(config):
         ({"concurrency": 0}, "--concurrency must be an integer >= 1"),
         ({"tag": "  "}, "--tag must not be empty"),
         ({"limit": 0}, "--limit must be an integer >= 1"),
+        ({"model_parallelism": 0}, "--model-parallelism must be an integer >= 1"),
+        ({"judge_parallelism": 0}, "--judge-parallelism must be an integer >= 1"),
     ],
 )
 def test_bad_overrides_are_rejected(config, kwargs, message):

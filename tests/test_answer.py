@@ -283,3 +283,22 @@ async def test_logs_progress_and_shows_text_only_at_debug(run, caplog):
     await client.aclose()
     assert "Made-up question c about tea?" in caplog.text
     assert "Secret answer" in caplog.text
+
+
+@pytest.mark.parametrize("parallelism", [1, 3])
+async def test_parallelism_limits_questions_in_flight(run, parallelism):
+    questions = [make_question(str(i)) for i in range(6)]
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion("Fine.")), delay_s=0.01)
+    client = make_client(endpoint, concurrency=8)
+    stats = await run_answers(
+        run=run,
+        questions=questions,
+        model_name="u",
+        model=MODEL,
+        client=client,
+        parallelism=parallelism,
+    )
+    await client.aclose()
+
+    assert stats.ok == 6
+    assert endpoint.max_in_flight == parallelism

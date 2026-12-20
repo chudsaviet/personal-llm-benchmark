@@ -53,6 +53,14 @@ class Scoring:
 
 
 @dataclass(frozen=True)
+class Parallelism:
+    """Calls each stage keeps in flight, on top of each endpoint's `concurrency`."""
+
+    model: int = 1  # model under test (answer stage)
+    judge: int = 4  # judge stage
+
+
+@dataclass(frozen=True)
 class Retry:
     attempts: int = 5
     initial_delay_s: float = 2
@@ -76,6 +84,7 @@ class Config:
     judge: Judge
     scoring: Scoring = Scoring()
     retry: Retry = Retry()
+    parallelism: Parallelism = Parallelism()
     run: RunOptions = RunOptions()
 
 
@@ -98,7 +107,7 @@ def load_config(path: str | os.PathLike = DEFAULT_CONFIG_PATH) -> Config:
         "top level",
         document,
         required=("schema_version", "endpoints", "models", "judge"),
-        optional=("scoring", "retry"),
+        optional=("scoring", "retry", "parallelism"),
     )
     if type(document["schema_version"]) is not int or document["schema_version"] != SCHEMA_VERSION:
         _fail(path, "top level", f"schema_version must be {SCHEMA_VERSION}")
@@ -108,7 +117,15 @@ def load_config(path: str | os.PathLike = DEFAULT_CONFIG_PATH) -> Config:
     judge = _parse_judge(path, document["judge"], models)
     scoring = _parse_scoring(path, document.get("scoring"))
     retry = _parse_retry(path, document.get("retry"))
-    return Config(endpoints=endpoints, models=models, judge=judge, scoring=scoring, retry=retry)
+    parallelism = _parse_parallelism(path, document.get("parallelism"))
+    return Config(
+        endpoints=endpoints,
+        models=models,
+        judge=judge,
+        scoring=scoring,
+        retry=retry,
+        parallelism=parallelism,
+    )
 
 
 def _parse_endpoints(path: Path, value: Any) -> dict[str, Endpoint]:
@@ -225,6 +242,19 @@ def _parse_retry(path: Path, value: Any) -> Retry:
     if retry.max_delay_s < retry.initial_delay_s:
         _fail(path, where, "max_delay_s must not be less than initial_delay_s")
     return retry
+
+
+def _parse_parallelism(path: Path, value: Any) -> Parallelism:
+    where = "parallelism"
+    if value is None:
+        return Parallelism()
+    body = _mapping(path, where, value)
+    _check_fields(path, where, body, required=(), optional=("model", "judge"))
+    defaults = Parallelism()
+    return Parallelism(
+        model=_integer(path, where, body, "model", defaults.model, minimum=1),
+        judge=_integer(path, where, body, "judge", defaults.judge, minimum=1),
+    )
 
 
 def _params(
@@ -368,6 +398,8 @@ def apply_overrides(
     concurrency: int | None = None,
     tag: str | None = None,
     limit: int | None = None,
+    model_parallelism: int | None = None,
+    judge_parallelism: int | None = None,
 ) -> Config:
     """Return a new config with CLI overrides applied. The input is not changed.
 
@@ -378,6 +410,7 @@ def apply_overrides(
       flag is a per-invocation cap for the whole run, so it is not limited to
       the endpoint of one model.
     - `tag`, `limit`: stored in `config.run` for the question selection.
+    - `model_parallelism`, `judge_parallelism`: replace `config.parallelism`.
 
     Raises ConfigError for unknown names or out-of-range values.
     """
@@ -389,6 +422,12 @@ def apply_overrides(
         raise ConfigError("--samples must be an integer >= 1")
     if concurrency is not None and (isinstance(concurrency, bool) or concurrency < 1):
         raise ConfigError("--concurrency must be an integer >= 1")
+    for flag, value in (
+        ("--model-parallelism", model_parallelism),
+        ("--judge-parallelism", judge_parallelism),
+    ):
+        if value is not None and (isinstance(value, bool) or value < 1):
+            raise ConfigError(f"{flag} must be an integer >= 1")
     if tag is not None and not tag.strip():
         raise ConfigError("--tag must not be empty")
     if limit is not None and (isinstance(limit, bool) or limit < 1):
@@ -407,13 +446,21 @@ def apply_overrides(
     if samples is not None:
         judge_config = replace(judge_config, samples=samples)
 
+    parallelism = replace(
+        config.parallelism,
+        model=config.parallelism.model if model_parallelism is None else model_parallelism,
+        judge=config.parallelism.judge if judge_parallelism is None else judge_parallelism,
+    )
+
     run = replace(
         config.run,
         model=config.run.model if model is None else model,
         tag=config.run.tag if tag is None else tag,
         limit=config.run.limit if limit is None else limit,
     )
-    return replace(config, endpoints=endpoints, judge=judge_config, run=run)
+    return replace(
+        config, endpoints=endpoints, judge=judge_config, parallelism=parallelism, run=run
+    )
 
 
 def load_dotenv_file(path: str | os.PathLike = DEFAULT_DOTENV_PATH) -> bool:

@@ -115,6 +115,10 @@ judge:
 scoring:
   failure_threshold: 0.3
 
+parallelism:
+  model: 1                     # in-flight calls to the model under test
+  judge: 4                     # in-flight calls to the judge
+
 retry:
   attempts: 5
   initial_delay_s: 2
@@ -129,7 +133,8 @@ retry:
   directory is loaded if present (it is already in `.gitignore`).
 - CLI flags override config values for one invocation, for example
   `--model qwen-local`, `--judge big-hosted`, `--samples 1`,
-  `--concurrency 4`, `--tag coding`, `--limit 20`.
+  `--concurrency 4`, `--model-parallelism 2`, `--judge-parallelism 8`,
+  `--tag coding`, `--limit 20`.
 - The effective configuration of a run, without secrets, is saved in the run
   directory, so every result can be traced back to its settings.
 
@@ -141,6 +146,10 @@ endpoint's `base_url`. It is the only module that does network I/O.
 - **One semaphore per endpoint**, sized by `concurrency`. A local llama.cpp
   server usually gets 1; hosted APIs get more. The answer and judge stages
   share the limit if they use the same endpoint.
+- **One limit per stage** on top of that: `parallelism.model` (default 1)
+  caps the answer stage's calls in flight, `parallelism.judge` (default 4)
+  the judge stage's. A stage runs at most the smaller of its own limit and
+  its endpoint's `concurrency`.
 - **Retries** with exponential backoff and jitter on timeouts, connection
   errors, HTTP 429 and 5xx. Other 4xx errors fail at once.
 - **Reasoning output:** when a server returns thinking text separately (such

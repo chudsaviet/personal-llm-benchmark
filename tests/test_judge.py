@@ -89,7 +89,9 @@ def verdicts(run: RunDir) -> dict:
     return read_jsonl_latest(run.judgments_path("judge-a"), ("id", "sample"))
 
 
-async def judge_run(run, client, *, questions=None, samples=None, judge=JUDGE, retry=FAST):
+async def judge_run(
+    run, client, *, questions=None, samples=None, judge=JUDGE, retry=FAST, parallelism=4
+):
     return await run_judgments(
         run=run,
         label="judge-a",
@@ -99,6 +101,7 @@ async def judge_run(run, client, *, questions=None, samples=None, judge=JUDGE, r
         client=client,
         samples=samples,
         retry=retry,
+        parallelism=parallelism,
     )
 
 
@@ -529,3 +532,16 @@ async def test_logs_progress_and_shows_reasoning_only_at_debug(tmp_path, caplog)
     await client.aclose()
     assert "judge [1/1]" in caplog.text
     assert "Matches the reference in substance." in caplog.text
+
+
+@pytest.mark.parametrize("parallelism", [1, 2])
+async def test_parallelism_limits_samples_in_flight(tmp_path, parallelism):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)), delay_s=0.01)
+    client = make_client(endpoint)  # endpoint concurrency 4
+    run = make_run(tmp_path, {Q1: "Made-up candidate.", Q2: "Another made-up candidate."})
+
+    stats = await judge_run(run, client, samples=3, parallelism=parallelism)
+    await client.aclose()
+
+    assert stats.ok == 6
+    assert endpoint.max_in_flight == parallelism

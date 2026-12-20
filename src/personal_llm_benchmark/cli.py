@@ -87,6 +87,18 @@ def _common_options() -> argparse.ArgumentParser:
     common.add_argument(
         "--concurrency", type=int, metavar="N", help="in-flight requests per endpoint"
     )
+    common.add_argument(
+        "--model-parallelism",
+        type=int,
+        metavar="N",
+        help="in-flight requests to the model under test (default: 1)",
+    )
+    common.add_argument(
+        "--judge-parallelism",
+        type=int,
+        metavar="N",
+        help="in-flight requests to the judge (default: 4)",
+    )
     common.add_argument("--tag", metavar="TAG", help="only questions with this tag")
     common.add_argument("--limit", type=int, metavar="N", help="only the first N questions")
     common.add_argument(
@@ -198,6 +210,8 @@ def _load_setup(args: argparse.Namespace, run: RunDir | None = None) -> Setup:
         concurrency=args.concurrency,
         tag=args.tag,
         limit=args.limit,
+        model_parallelism=args.model_parallelism,
+        judge_parallelism=args.judge_parallelism,
     )
     questions = select_questions(
         load_questions(args.questions), config.run.tag, config.run.limit, item_ids
@@ -252,6 +266,7 @@ def config_snapshot(config: Config) -> dict[str, Any]:
         },
         "scoring": {"failure_threshold": config.scoring.failure_threshold},
         "retry": asdict(config.retry),
+        "parallelism": asdict(config.parallelism),
     }
 
 
@@ -361,6 +376,7 @@ async def _answer(
         client=pool.for_model(model),
         reanswer_changed=reanswer_changed,
         eta=eta,
+        parallelism=config.parallelism.model,
     )
 
 
@@ -382,6 +398,7 @@ async def _judge(
         client=pool.for_model(judge_model),
         retry=_retry_policy(config),
         eta=eta,
+        parallelism=config.parallelism.judge,
     )
 
 
@@ -459,19 +476,25 @@ def _plan_eta(config_path: Path, setup: Setup, model_name: str | None, *, judgin
     count = len(setup.questions)
     eta = Eta()
 
-    def add(stage: str, name: str, calls: int) -> None:
+    def add(stage: str, name: str, calls: int, parallelism: int) -> None:
+        endpoint_concurrency = config.endpoints[config.models[name].endpoint].concurrency
         eta.add_stage(
             stage,
             name,
             calls,
             prior_s=timings.get(timings_key(stage, name)),
-            concurrency=config.endpoints[config.models[name].endpoint].concurrency,
+            concurrency=min(endpoint_concurrency, parallelism),
         )
 
     if model_name is not None:
-        add("answer", model_name, count)
+        add("answer", model_name, count, config.parallelism.model)
     if judging:
-        add("judge", config.judge.model, count * config.judge.samples)
+        add(
+            "judge",
+            config.judge.model,
+            count * config.judge.samples,
+            config.parallelism.judge,
+        )
     return eta
 
 

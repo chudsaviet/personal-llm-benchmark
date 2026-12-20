@@ -72,14 +72,19 @@ async def run_answers(
     reanswer_changed: bool = False,
     limit: int | None = None,
     eta: Eta | None = None,
+    parallelism: int = 1,
 ) -> AnswerStats:
     """Answer every question that has no finished answer yet.
 
     Raises ChangedQuestionError before any request is
     made if a finished answer exists for a question whose text has changed, unless
     `reanswer_changed` is set. `limit` caps the number of model calls.
+    At most ``parallelism`` questions are in flight at once (the endpoint's
+    ``concurrency`` caps them too).
     With ``eta``, each progress line ends with the estimated time left.
     """
+    if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
+        raise ValueError("parallelism must be an integer >= 1")
     existing = read_jsonl_latest(run.answers_path, "id")
     stats = AnswerStats()
     pending: list[tuple[Question, str]] = []
@@ -122,7 +127,13 @@ async def run_answers(
             outcome += f"; {eta.describe()}"
         log.info("answer [%d/%d] %s (%s): %s", done, total, question.id, question.name, outcome)
 
+    semaphore = asyncio.Semaphore(parallelism)
+
     async def answer_one(question: Question, current_hash: str) -> None:
+        async with semaphore:
+            await _answer_one(question, current_hash)
+
+    async def _answer_one(question: Question, current_hash: str) -> None:
         # Question text only at DEBUG (--verbose): see ARCHITECTURE.md, Privacy.
         log.debug(
             "asking %s (%s):\n%s", question.id, question.name, indent(build_user_text(question))
