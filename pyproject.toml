@@ -1,0 +1,10 @@
+[project]
+name = "personal-llm-benchmark"
+version = "0.1.0"
+description = "Benchmark LLMs on your own questions from past LLM app chats."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.15"
+dependencies = [
+    "pyyaml>=6.0",
+]
