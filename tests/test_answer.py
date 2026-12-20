@@ -1,0 +1,257 @@
+import json
+from pathlib import Path
+
+import pytest
+from helpers import BASE_URL, FakeEndpoint, chat_completion, error_body
+
+from personal_llm_benchmark.answer import (
+    ChangedQuestionError,
+    build_user_text,
+    question_sha256,
+    run_answers,
+)
+from personal_llm_benchmark.client import ChatClient, RetryPolicy
+from personal_llm_benchmark.config import Model
+from personal_llm_benchmark.questions import Question
+from personal_llm_benchmark.store import RunDir, read_jsonl_latest
+
+FAST = RetryPolicy(attempts=1, initial_delay_s=0, max_delay_s=0)
+PARAMS = {"temperature": 0.0, "max_tokens": 64}
+MODEL = Model(name="under-test", endpoint="fake", model="fake-model", params=PARAMS)
+
+
+def make_question(qid: str, **overrides) -> Question:
+    fields = {
+        "source": "made-up-source",
+        "file": Path("made-up.yaml"),
+        "id": qid,
+        "name": f"Item {qid}",
+        "question": f"Made-up question {qid} about tea?",
+        "answer": "Reference text.",
+    }
+    fields.update(overrides)
+    return Question(**fields)
+
+
+def make_client(endpoint: FakeEndpoint, concurrency: int = 1) -> ChatClient:
+    async def no_sleep(delay: float) -> None:
+        pass
+
+    return ChatClient(
+        base_url=BASE_URL,
+        api_key="test-key",
+        concurrency=concurrency,
+        retry=FAST,
+        timeout_s=5.0,
+        http_client=endpoint.http_client(),
+        sleep=no_sleep,
+    )
+
+
+@pytest.fixture
+def run(tmp_path) -> RunDir:
+    return RunDir.create(tmp_path / "runs", "2026-12-19T201500-under-test", {"schema_version": 1})
+
+
+def answers(run: RunDir) -> dict:
+    return read_jsonl_latest(run.answers_path, "id")
+
+
+def test_build_user_text_joins_context_and_question():
+    plain = make_question("a")
+    with_context = make_question("b", context="Made-up context.")
+
+    assert build_user_text(plain) == plain.question
+    assert build_user_text(with_context) == "Made-up context.\n\n" + with_context.question
+    assert question_sha256(with_context) != question_sha256(plain)
+
+
+async def test_successful_run_writes_answers(run):
+    questions = [make_question("b"), make_question("a")]
+    endpoint = FakeEndpoint(
+        handler=lambda body, i: (200, chat_completion(f"Answer {i}.", model="served-x"))
+    )
+    client = make_client(endpoint)
+
+    stats = await run_answers(
+        run=run, questions=questions, model_name="under-test", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped, stats.errors) == (2, 0, 0)
+    stored = answers(run)
+    assert set(stored) == {"a", "b"}
+    record = stored["a"]
+    assert record["status"] == "ok"
+    assert record["question_sha256"] == question_sha256(questions[1])
+    assert record["served_model"] == "served-x"
+    assert record["finished_at"].endswith("Z")
+    assert record["latency_s"] >= 0
+    # Requests go out in id order when concurrency is 1.
+    assert [r["messages"][-1]["content"] for r in endpoint.requests] == [
+        "Made-up question a about tea?",
+        "Made-up question b about tea?",
+    ]
+    assert all(r["model"] == "fake-model" and r["temperature"] == 0.0 for r in endpoint.requests)
+
+
+async def test_resume_skips_ok_items(run):
+    questions = [make_question("a"), make_question("b")]
+    first = FakeEndpoint(handler=lambda body, i: (200, chat_completion("First.")))
+    client = make_client(first)
+    await run_answers(run=run, questions=questions, model_name="u", model=MODEL, client=client)
+    await client.aclose()
+
+    second = FakeEndpoint(script=[])
+    client = make_client(second)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped, stats.errors) == (0, 2, 0)
+    assert second.requests == []
+
+
+async def test_error_record_is_retried_on_next_run(run):
+    questions = [make_question("a")]
+    failing = FakeEndpoint(script=[(400, error_body("bad request"))])
+    client = make_client(failing)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.errors) == (0, 1)
+    assert answers(run)["a"]["status"] == "error"
+
+    working = FakeEndpoint(script=[(200, chat_completion("Now fine."))])
+    client = make_client(working)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert (stats.ok, stats.errors) == (1, 0)
+    assert len(working.requests) == 1
+    assert answers(run)["a"]["status"] == "ok"
+    assert answers(run)["a"]["answer"] == "Now fine."
+
+
+async def test_changed_question_raises_and_writes_nothing(run):
+    original = [make_question("a"), make_question("b")]
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion("Old.")))
+    client = make_client(endpoint)
+    await run_answers(run=run, questions=original, model_name="u", model=MODEL, client=client)
+    await client.aclose()
+    before = run.answers_path.read_text(encoding="utf-8")
+
+    edited = [make_question("a", question="Made-up edited question?"), make_question("b")]
+    untouched = FakeEndpoint(script=[])
+    client = make_client(untouched)
+    with pytest.raises(ChangedQuestionError, match="item\\(s\\): a") as excinfo:
+        await run_answers(run=run, questions=edited, model_name="u", model=MODEL, client=client)
+    await client.aclose()
+
+    assert untouched.requests == []
+    assert run.answers_path.read_text(encoding="utf-8") == before
+    assert "Made-up edited question" not in str(excinfo.value)
+
+
+async def test_reanswer_changed_answers_changed_items(run):
+    original = [make_question("a")]
+    client = make_client(FakeEndpoint(handler=lambda body, i: (200, chat_completion("Old."))))
+    await run_answers(run=run, questions=original, model_name="u", model=MODEL, client=client)
+    await client.aclose()
+
+    edited = [make_question("a", context="Made-up context.")]
+    endpoint = FakeEndpoint(script=[(200, chat_completion("New."))])
+    client = make_client(endpoint)
+    stats = await run_answers(
+        run=run,
+        questions=edited,
+        model_name="u",
+        model=MODEL,
+        client=client,
+        reanswer_changed=True,
+    )
+    await client.aclose()
+
+    assert stats.ok == 1
+    assert endpoint.requests[0]["messages"][-1]["content"].startswith("Made-up context.\n\n")
+    record = answers(run)["a"]
+    assert record["answer"] == "New."
+    assert record["question_sha256"] == question_sha256(edited[0])
+
+
+async def test_limit_counts_only_model_calls(run):
+    questions = [make_question(q) for q in ("a", "b", "c", "d")]
+    client = make_client(FakeEndpoint(script=[(200, chat_completion("Done."))]))
+    await run_answers(run=run, questions=questions[:1], model_name="u", model=MODEL, client=client)
+    await client.aclose()
+
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion("Limited.")))
+    client = make_client(endpoint)
+    stats = await run_answers(
+        run=run, questions=questions, model_name="u", model=MODEL, client=client, limit=2
+    )
+    await client.aclose()
+
+    # "a" is already answered and is skipped; the limit applies to "b" and "c" only.
+    assert (stats.ok, stats.skipped) == (2, 1)
+    assert len(endpoint.requests) == 2
+    assert set(answers(run)) == {"a", "b", "c"}
+
+
+async def test_reasoning_and_usage_are_stored(run):
+    endpoint = FakeEndpoint(
+        script=[(200, chat_completion("Final.", reasoning_content="Thinking."))]
+    )
+    client = make_client(endpoint)
+    await run_answers(
+        run=run, questions=[make_question("a")], model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    record = answers(run)["a"]
+    assert record["reasoning"] == "Thinking."
+    assert record["answer"] == "Final."
+    assert record["usage"] == {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+
+
+async def test_system_prompt_is_sent_first(run):
+    model = Model(
+        name="under-test",
+        endpoint="fake",
+        model="fake-model",
+        system_prompt="Made-up system prompt.",
+        params=PARAMS,
+    )
+    endpoint = FakeEndpoint(script=[(200, chat_completion("Ok."))])
+    client = make_client(endpoint)
+    await run_answers(
+        run=run, questions=[make_question("a")], model_name="u", model=model, client=client
+    )
+    await client.aclose()
+
+    assert endpoint.requests[0]["messages"] == [
+        {"role": "system", "content": "Made-up system prompt."},
+        {"role": "user", "content": "Made-up question a about tea?"},
+    ]
+
+
+async def test_error_records_do_not_contain_question_text(run):
+    question = make_question("a", question="Made-up secret question text?")
+    endpoint = FakeEndpoint(script=[(400, error_body("nope"))])
+    client = make_client(endpoint)
+    stats = await run_answers(
+        run=run, questions=[question], model_name="u", model=MODEL, client=client
+    )
+    await client.aclose()
+
+    assert stats.errors == 1
+    raw = run.answers_path.read_text(encoding="utf-8")
+    assert "Made-up secret question" not in raw
+    record = json.loads(raw.splitlines()[0])
+    assert record["status"] == "error"
+    assert "Made-up secret" not in record["error"]
