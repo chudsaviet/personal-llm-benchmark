@@ -104,3 +104,89 @@ class FakeEndpoint:
             # Re-create the error with the real request attached, as httpx would.
             return type(step)(str(step), request=request)
         return step
+
+
+# --- a made-up project for end-to-end and CLI tests ------------------------------
+
+JUDGE_API_MODEL = "judge-api-model"
+ITEM_IDS = (
+    "5b1d0c7e-3f2a-4e6b-9c8d-1a2b3c4d5e01",
+    "5b1d0c7e-3f2a-4e6b-9c8d-1a2b3c4d5e02",
+    "5b1d0c7e-3f2a-4e6b-9c8d-1a2b3c4d5e03",
+    "5b1d0c7e-3f2a-4e6b-9c8d-1a2b3c4d5e04",
+)
+# question text -> (tags, answer the fake model gives)
+MADE_UP_ITEMS = {
+    "Q alpha?": (["coding"], "GOOD"),
+    "Q beta?": (["coding", "history"], "OK"),
+    "Q gamma?": (["history"], "BAD"),
+    "Q delta?": ([], "GOOD"),
+}
+# the fake judge's score for each answer it can be shown
+JUDGE_SCORES = {"GOOD": 0.9, "OK": 0.6, "BAD": 0.1}
+
+CONFIG_TEXT = f"""\
+schema_version: 1
+endpoints:
+  fake:
+    base_url: {BASE_URL}
+    concurrency: 2
+models:
+  under:
+    endpoint: fake
+    model: model-under
+    params: {{temperature: 0.0, max_tokens: 64}}
+  other:
+    endpoint: fake
+    model: model-other
+  judge-m:
+    endpoint: fake
+    model: {JUDGE_API_MODEL}
+judge:
+  model: judge-m
+  samples: 3
+retry:
+  attempts: 2
+  initial_delay_s: 0
+  max_delay_s: 0
+  timeout_s: 5
+"""
+
+
+def questions_text(replace: dict[int, str] | None = None) -> str:
+    """The made-up question file; ``replace`` maps an item index to a new question text."""
+    replace = replace or {}
+    lines = ["schema_version: 1", "source: made-up-app", "items:"]
+    for index, (item_id, (question, (tags, _answer))) in enumerate(
+        zip(ITEM_IDS, MADE_UP_ITEMS.items(), strict=True)
+    ):
+        question = replace.get(index, question)
+        lines += [
+            f"  - id: {item_id}",
+            f"    name: Made-up item {index + 1}",
+            f'    question: "{question}"',
+            "    answer: made-up reference answer",
+            f"    tags: [{', '.join(tags)}]",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def write_project(root) -> tuple:
+    """Write config.yaml and questions/made-up.yaml under ``root``. Returns their paths."""
+    config = root / "config.yaml"
+    config.write_text(CONFIG_TEXT, encoding="utf-8")
+    questions = root / "questions"
+    questions.mkdir()
+    (questions / "made-up.yaml").write_text(questions_text(), encoding="utf-8")
+    return config, questions
+
+
+def project_handler(body: dict[str, Any], _index: int) -> tuple[int, dict[str, Any]]:
+    """Plays the made-up model under test and the made-up judge."""
+    if body["model"] == JUDGE_API_MODEL:
+        candidate = body["messages"][0]["content"].rsplit("## Candidate answer", 1)[1].strip()
+        verdict = {"reasoning": "made-up reasoning", "score": JUDGE_SCORES[candidate]}
+        return 200, chat_completion(json.dumps(verdict))
+    question = body["messages"][-1]["content"]
+    _tags, answer = MADE_UP_ITEMS.get(question, ([], "OK"))
+    return 200, chat_completion(answer)

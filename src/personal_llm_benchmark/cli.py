@@ -1,14 +1,142 @@
-"""Command-line entry point."""
+"""Command-line entry point: answer, judge, report, run, compare and fill-ids.
+
+Exit codes: 0 success; 1 stage or data error (a changed question, a run without
+summary.json, items that failed); 2 usage or configuration error.
+
+Common options go after the subcommand, for example
+`personal-llm-benchmark run --model qwen-local --tag coding`.
+"""
+
+from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
+import logging
 import sys
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
-from personal_llm_benchmark import fill_ids
+from personal_llm_benchmark import __version__, fill_ids
+from personal_llm_benchmark.answer import AnswerStats, ChangedQuestionError, run_answers
+from personal_llm_benchmark.client import ChatClient, RetryPolicy
+from personal_llm_benchmark.compare import (
+    CompareError,
+    compare_runs,
+    load_summary,
+    write_markdown,
+)
+from personal_llm_benchmark.compare import format_terminal as format_comparison
+from personal_llm_benchmark.config import (
+    DEFAULT_CONFIG_PATH,
+    SCHEMA_VERSION,
+    Config,
+    ConfigError,
+    Endpoint,
+    Model,
+    Retry,
+    api_key_for,
+    apply_overrides,
+    load_config,
+    load_dotenv_file,
+)
+from personal_llm_benchmark.judge import JudgeStats, run_judgments
+from personal_llm_benchmark.questions import (
+    DEFAULT_QUESTIONS_DIR,
+    Question,
+    QuestionError,
+    load_questions,
+)
+from personal_llm_benchmark.report import format_terminal as format_summary
+from personal_llm_benchmark.report import write_reports
+from personal_llm_benchmark.scoring import Summary, summarize
+from personal_llm_benchmark.store import RunDir, read_jsonl_latest, run_name
+
+EXIT_OK = 0
+EXIT_STAGE_ERROR = 1
+EXIT_USAGE_ERROR = 2
+
+RUNS_DIR_NAME = "runs"  # created beside the config file: personal/runs by default
+
+log = logging.getLogger(__name__)
+
+
+class UsageError(Exception):
+    """A bad selection or missing option. Exit code 2."""
+
+
+# --- argument parsing ----------------------------------------------------------
+
+
+def _common_options() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        metavar="PATH",
+        help=f"configuration file (default: {DEFAULT_CONFIG_PATH})",
+    )
+    common.add_argument("--model", metavar="NAME", help="model under test (a name in models)")
+    common.add_argument("--judge", metavar="NAME", help="judge model (a name in models)")
+    common.add_argument("--samples", type=int, metavar="N", help="judge samples per answer")
+    common.add_argument(
+        "--concurrency", type=int, metavar="N", help="in-flight requests per endpoint"
+    )
+    common.add_argument("--tag", metavar="TAG", help="only questions with this tag")
+    common.add_argument("--limit", type=int, metavar="N", help="only the first N questions")
+    common.add_argument(
+        "--questions",
+        type=Path,
+        default=DEFAULT_QUESTIONS_DIR,
+        metavar="DIR",
+        help=f"question files (default: {DEFAULT_QUESTIONS_DIR})",
+    )
+    common.add_argument("--verbose", action="store_true", help="debug logging")
+    return common
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="personal-llm-benchmark")
     subparsers = parser.add_subparsers(dest="command")
+    common = _common_options()
+
+    answer = subparsers.add_parser(
+        "answer", parents=[common], help="ask the model under test each question"
+    )
+    answer.add_argument(
+        "--run", type=Path, metavar="DIR", help="existing run directory (default: a new one)"
+    )
+    answer.add_argument(
+        "--reanswer-changed",
+        action="store_true",
+        help="answer again the questions whose text changed since they were answered",
+    )
+
+    judge = subparsers.add_parser("judge", parents=[common], help="judge the answers of a run")
+    judge.add_argument("--run", type=Path, metavar="DIR", required=True, help="run directory")
+
+    report = subparsers.add_parser(
+        "report", parents=[common], help="summarize a run and write its reports"
+    )
+    report.add_argument("--run", type=Path, metavar="DIR", required=True, help="run directory")
+
+    run = subparsers.add_parser("run", parents=[common], help="answer, judge and report in one go")
+    run.add_argument(
+        "--reanswer-changed",
+        action="store_true",
+        help="answer again the questions whose text changed since they were answered",
+    )
+
+    compare = subparsers.add_parser(
+        "compare", help="compare runs over the items they share (reads summary.json)"
+    )
+    compare.add_argument("runs", nargs="+", type=Path, metavar="RUN", help="run directories")
+    compare.add_argument("--markdown", type=Path, metavar="PATH", help="also write a table")
+    compare.add_argument("--verbose", action="store_true", help="debug logging")
 
     fill = subparsers.add_parser(
         "fill-ids",
@@ -23,11 +151,379 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+# --- setup ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Setup:
+    config: Config
+    questions: list[Question]
+
+
+def select_questions(
+    questions: Sequence[Question], tag: str | None, limit: int | None
+) -> list[Question]:
+    """Questions with ``tag`` (if given), in file order, the first ``limit`` (if given)."""
+    selected = [q for q in questions if tag is None or tag in q.tags]
+    if tag is not None and not selected:
+        raise UsageError(f"no question has the tag {tag!r}")
+    if limit is not None:
+        selected = selected[:limit]
+    if not selected:
+        raise UsageError("no questions to process")
+    return selected
+
+
+def _load_setup(args: argparse.Namespace) -> Setup:
+    config = apply_overrides(
+        load_config(args.config),
+        model=args.model,
+        judge=args.judge,
+        samples=args.samples,
+        concurrency=args.concurrency,
+        tag=args.tag,
+        limit=args.limit,
+    )
+    questions = select_questions(load_questions(args.questions), config.run.tag, config.run.limit)
+    log.debug("config %s, %d question(s) from %s", args.config, len(questions), args.questions)
+    return Setup(config=config, questions=questions)
+
+
+def _model_under_test(config: Config, fallback: str | None) -> str:
+    """The model to answer with: ``--model`` first, then ``fallback`` (a run's manifest)."""
+    name = config.run.model or fallback
+    if name is None:
+        raise UsageError("no model under test: pass --model NAME")
+    if name not in config.models:
+        raise ConfigError(f"model {name!r} is not defined in models")
+    return name
+
+
+def config_snapshot(config: Config) -> dict[str, Any]:
+    """The effective configuration without secrets (API keys are never stored, only names)."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "endpoints": {
+            name: {
+                "base_url": endpoint.base_url,
+                "api_key_env": endpoint.api_key_env,
+                "concurrency": endpoint.concurrency,
+            }
+            for name, endpoint in config.endpoints.items()
+        },
+        "models": {
+            name: {
+                "endpoint": model.endpoint,
+                "model": model.model,
+                "system_prompt": model.system_prompt,
+                "params": dict(model.params),
+            }
+            for name, model in config.models.items()
+        },
+        "judge": {
+            "model": config.judge.model,
+            "samples": config.judge.samples,
+            "params": dict(config.judge.params),
+        },
+        "scoring": {"failure_threshold": config.scoring.failure_threshold},
+        "retry": asdict(config.retry),
+    }
+
+
+def _question_file_hashes(questions: Sequence[Question]) -> dict[str, str]:
+    hashes = {}
+    for path in sorted({q.file for q in questions}):
+        hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _create_run(config_path: Path, setup: Setup, model_name: str) -> RunDir:
+    """Create ``<config dir>/runs/<timestamp>-<model>`` with its run.json manifest."""
+    config = setup.config
+    manifest = {
+        "program_version": __version__,
+        "started_at": _now(),
+        "model": model_name,
+        "judge": config.judge.model,
+        "config": config_snapshot(config),
+        "selection": {"tag": config.run.tag, "limit": config.run.limit},
+        "question_files": _question_file_hashes(setup.questions),
+        "item_ids": [q.id for q in setup.questions],
+    }
+    root = Path(config_path).parent / RUNS_DIR_NAME
+    return RunDir.create(root, run_name(model_name), manifest)
+
+
+def _open_run(path: Path) -> RunDir:
+    try:
+        return RunDir.open(path)
+    except FileNotFoundError as e:
+        raise UsageError(str(e)) from e
+
+
+# --- stages --------------------------------------------------------------------
+
+
+def make_client(endpoint: Endpoint, retry: Retry) -> ChatClient:
+    """The client for one endpoint. Tests replace this to reach a fake endpoint."""
+    return ChatClient(
+        base_url=endpoint.base_url,
+        api_key=api_key_for(endpoint),
+        concurrency=endpoint.concurrency,
+        retry=RetryPolicy(
+            attempts=retry.attempts,
+            initial_delay_s=retry.initial_delay_s,
+            max_delay_s=retry.max_delay_s,
+        ),
+        timeout_s=retry.timeout_s,
+    )
+
+
+class ClientPool:
+    """One client per endpoint, so the answer and judge stages share its semaphore."""
+
+    def __init__(self, config: Config) -> None:
+        self._config = config
+        self._clients: dict[str, ChatClient] = {}
+
+    def for_model(self, model: Model) -> ChatClient:
+        if model.endpoint not in self._clients:
+            endpoint = self._config.endpoints[model.endpoint]
+            self._clients[model.endpoint] = make_client(endpoint, self._config.retry)
+        return self._clients[model.endpoint]
+
+    async def aclose(self) -> None:
+        for client in self._clients.values():
+            await client.aclose()
+
+
+async def _with_pool[T](config: Config, body: Callable[[ClientPool], Awaitable[T]]) -> T:
+    pool = ClientPool(config)
+    try:
+        return await body(pool)
+    finally:
+        await pool.aclose()
+
+
+def _retry_policy(config: Config) -> RetryPolicy:
+    return RetryPolicy(
+        attempts=config.retry.attempts,
+        initial_delay_s=config.retry.initial_delay_s,
+        max_delay_s=config.retry.max_delay_s,
+    )
+
+
+async def _answer(
+    *,
+    config: Config,
+    questions: list[Question],
+    run: RunDir,
+    model_name: str,
+    reanswer_changed: bool,
+    pool: ClientPool,
+) -> AnswerStats:
+    model = config.models[model_name]
+    return await run_answers(
+        run=run,
+        questions=questions,
+        model_name=model_name,
+        model=model,
+        client=pool.for_model(model),
+        reanswer_changed=reanswer_changed,
+    )
+
+
+async def _judge(
+    *, config: Config, questions: list[Question], run: RunDir, pool: ClientPool
+) -> JudgeStats:
+    judge_model = config.models[config.judge.model]
+    return await run_judgments(
+        run=run,
+        label=config.judge.model,
+        questions=questions,
+        judge=config.judge,
+        judge_model=judge_model,
+        client=pool.for_model(judge_model),
+        retry=_retry_policy(config),
+    )
+
+
+def _print_answer(stats: AnswerStats) -> None:
+    print(f"answer: {stats.ok} answered, {stats.skipped} already done, {stats.errors} failed")
+
+
+def _print_judge(label: str, stats: JudgeStats) -> None:
+    print(
+        f"judge {label}: {stats.ok} verdicts, {stats.skipped} already done, {stats.errors} failed"
+    )
+
+
+def _log_failures(run: RunDir, label: str, questions: Sequence[Question]) -> None:
+    """Log the ids and names of items whose last record is an error. Never their text."""
+    names = {q.id: q.name for q in questions}
+    for key, record in read_jsonl_latest(run.answers_path, "id").items():
+        if record.get("status") == "error":
+            log.warning("answer failed for item %s (%s)", key, names.get(key, "?"))
+    for key, record in read_jsonl_latest(run.judgments_path(label), ("id", "sample")).items():
+        if record.get("status") == "error":
+            item_id, sample = key
+            log.warning(
+                "judge %s failed for item %s (%s), sample %d",
+                label,
+                item_id,
+                names.get(item_id, "?"),
+                sample,
+            )
+
+
+def _report(run: RunDir, setup: Setup) -> Summary:
+    config = setup.config
+    summary = summarize(
+        run,
+        setup.questions,
+        judge_label=config.judge.model,
+        threshold=config.scoring.failure_threshold,
+    )
+    write_reports(run, summary)
+    print(format_summary(summary), end="")
+    log.info("reports written to %s", run.path)
+    return summary
+
+
+# --- commands ------------------------------------------------------------------
+
+
+def _cmd_answer(args: argparse.Namespace) -> int:
+    setup = _load_setup(args)
+    if args.run is not None:
+        run = _open_run(args.run)
+        model_name = _model_under_test(setup.config, run.read_manifest().get("model"))
+    else:
+        model_name = _model_under_test(setup.config, None)
+        run = _create_run(args.config, setup, model_name)
+        log.info("new run directory: %s", run.path)
+
+    async def body(pool: ClientPool) -> AnswerStats:
+        return await _answer(
+            config=setup.config,
+            questions=setup.questions,
+            run=run,
+            model_name=model_name,
+            reanswer_changed=args.reanswer_changed,
+            pool=pool,
+        )
+
+    stats = asyncio.run(_with_pool(setup.config, body))
+    _print_answer(stats)
+    _log_failures(run, setup.config.judge.model, setup.questions)
+    print(f"Run directory: {run.path}")
+    return EXIT_STAGE_ERROR if stats.errors else EXIT_OK
+
+
+def _cmd_judge(args: argparse.Namespace) -> int:
+    setup = _load_setup(args)
+    run = _open_run(args.run)
+
+    async def body(pool: ClientPool) -> JudgeStats:
+        return await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
+
+    stats = asyncio.run(_with_pool(setup.config, body))
+    _print_judge(setup.config.judge.model, stats)
+    _log_failures(run, setup.config.judge.model, setup.questions)
+    print(f"Run directory: {run.path}")
+    return EXIT_STAGE_ERROR if stats.errors else EXIT_OK
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    setup = _load_setup(args)
+    run = _open_run(args.run)
+    _report(run, setup)
+    print(f"Run directory: {run.path}")
+    return EXIT_OK
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    setup = _load_setup(args)
+    model_name = _model_under_test(setup.config, None)
+    run = _create_run(args.config, setup, model_name)
+    print(f"Run directory: {run.path}", flush=True)
+
+    async def body(pool: ClientPool) -> tuple[AnswerStats, JudgeStats]:
+        answers = await _answer(
+            config=setup.config,
+            questions=setup.questions,
+            run=run,
+            model_name=model_name,
+            reanswer_changed=args.reanswer_changed,
+            pool=pool,
+        )
+        judged = await _judge(config=setup.config, questions=setup.questions, run=run, pool=pool)
+        return answers, judged
+
+    answer_stats, judge_stats = asyncio.run(_with_pool(setup.config, body))
+    _print_answer(answer_stats)
+    _print_judge(setup.config.judge.model, judge_stats)
+    _log_failures(run, setup.config.judge.model, setup.questions)
+    _report(run, setup)
+    print(f"Run directory: {run.path}")
+    failed = answer_stats.errors or judge_stats.errors
+    return EXIT_STAGE_ERROR if failed else EXIT_OK
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    runs = []
+    for path in args.runs:
+        summary = load_summary(path)
+        runs.append((path.name or str(path), summary))
+    comparison = compare_runs(runs)
+    print(format_comparison(comparison), end="")
+    if args.markdown is not None:
+        write_markdown(args.markdown, comparison)
+        log.info("comparison written to %s", args.markdown)
+    return EXIT_OK
+
+
+_COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "answer": _cmd_answer,
+    "judge": _cmd_judge,
+    "report": _cmd_report,
+    "run": _cmd_run,
+    "compare": _cmd_compare,
+}
+
+
+def _configure_logging(verbose: bool) -> None:
+    """Log to the current stderr. Item ids and names only, unless verbose."""
+    logger = logging.getLogger("personal_llm_benchmark")
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command is None:
+        return EXIT_OK
     if args.command == "fill-ids":
         return fill_ids.main([str(p) for p in args.paths])
-    return 0
+
+    _configure_logging(getattr(args, "verbose", False))
+    load_dotenv_file()
+    try:
+        return _COMMANDS[args.command](args)
+    except (UsageError, ConfigError, QuestionError) as e:
+        log.error("%s", e)
+        return EXIT_USAGE_ERROR
+    except (ChangedQuestionError, CompareError, OSError, ValueError) as e:
+        log.error("%s", e)
+        return EXIT_STAGE_ERROR
 
 
 if __name__ == "__main__":

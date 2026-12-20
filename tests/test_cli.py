@@ -1,0 +1,140 @@
+import json
+
+import pytest
+from helpers import FakeEndpoint, project_handler, questions_text, write_project
+
+from personal_llm_benchmark import cli
+from personal_llm_benchmark.cli import main
+from personal_llm_benchmark.client import ChatClient, RetryPolicy
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    endpoint = FakeEndpoint(handler=project_handler)
+
+    def make_client(endpoint_config, retry):
+        return ChatClient(
+            base_url=endpoint_config.base_url,
+            api_key=None,
+            concurrency=endpoint_config.concurrency,
+            retry=RetryPolicy(attempts=retry.attempts, initial_delay_s=0, max_delay_s=0),
+            timeout_s=retry.timeout_s,
+            http_client=endpoint.http_client(),
+        )
+
+    monkeypatch.setattr(cli, "make_client", make_client)
+    return endpoint
+
+
+def _args(config, questions, *extra):
+    return ["--config", str(config), "--questions", str(questions), *extra]
+
+
+def test_missing_config_exits_2(tmp_path, capsys):
+    questions = tmp_path / "questions"
+    questions.mkdir()
+
+    code = main(["run", *_args(tmp_path / "missing.yaml", questions, "--model", "under")])
+
+    assert code == 2
+    assert "missing.yaml" in capsys.readouterr().err
+
+
+def test_invalid_config_exits_2(tmp_path, capsys):
+    config, questions = write_project(tmp_path)
+    config.write_text(config.read_text(encoding="utf-8") + "surprise: 1\n", encoding="utf-8")
+
+    code = main(["run", *_args(config, questions, "--model", "under")])
+
+    assert code == 2
+    assert "unknown key" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", [["--model", "nope"], ["--judge", "nope"]])
+def test_unknown_model_in_override_exits_2(tmp_path, option, capsys):
+    config, questions = write_project(tmp_path)
+
+    code = main(["run", *_args(config, questions, "--model", "under", *option)])
+
+    assert code == 2
+    assert "not defined in models" in capsys.readouterr().err
+
+
+def test_run_without_model_exits_2_and_creates_nothing(tmp_path, capsys):
+    config, questions = write_project(tmp_path)
+
+    code = main(["run", *_args(config, questions)])
+
+    assert code == 2
+    assert "--model" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_unknown_tag_exits_2(tmp_path, capsys):
+    config, questions = write_project(tmp_path)
+
+    code = main(["run", *_args(config, questions, "--model", "under", "--tag", "nothing")])
+
+    assert code == 2
+
+
+def test_report_on_missing_run_exits_2(tmp_path, capsys):
+    config, questions = write_project(tmp_path)
+
+    code = main(["report", *_args(config, questions, "--run", str(tmp_path / "no-such-run"))])
+
+    assert code == 2
+
+
+def test_changed_question_exits_1_until_reanswered(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    assert main(["run", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+    answers_before = len(fake.requests)
+    capsys.readouterr()
+
+    (questions / "made-up.yaml").write_text(
+        questions_text({0: "Q alpha? edited"}), encoding="utf-8"
+    )
+
+    code = main(["answer", *_args(config, questions, "--run", str(run_dir), "--model", "under")])
+
+    assert code == 1
+    assert "changed" in capsys.readouterr().err
+    assert len(fake.requests) == answers_before  # nothing was sent to the model
+
+    code = main(
+        [
+            "answer",
+            *_args(config, questions, "--run", str(run_dir), "--model", "under"),
+            "--reanswer-changed",
+        ]
+    )
+    assert code == 0
+    records = [json.loads(line) for line in (run_dir / "answers.jsonl").read_text().splitlines()]
+    assert len(records) == 5  # four originals and the one re-answered item
+    assert records[-1]["id"] == cli.load_questions(questions)[0].id
+
+
+def test_compare_refuses_run_without_summary(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    assert main(["answer", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+    capsys.readouterr()
+
+    code = main(["compare", str(run_dir)])
+
+    assert code == 1
+    assert "no summary.json" in capsys.readouterr().err
+
+
+def test_stages_run_separately_on_one_run_directory(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)
+    assert main(["answer", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+
+    assert main(["judge", *_args(config, questions, "--run", str(run_dir))]) == 0
+    assert main(["report", *_args(config, questions, "--run", str(run_dir))]) == 0
+
+    assert (run_dir / "summary.json").is_file()
+    assert "answer: 4 answered" in capsys.readouterr().out
