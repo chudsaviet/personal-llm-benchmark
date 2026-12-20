@@ -410,6 +410,13 @@ def _print_judge(label: str, stats: JudgeStats) -> None:
     print(
         f"judge {label}: {stats.ok} verdicts, {stats.skipped} already done, {stats.errors} failed"
     )
+    if stats.json_schema_fallback:
+        log.info("judge %s: the endpoint refused the JSON schema; asked without it", label)
+    if stats.system_message_fallback:
+        log.info(
+            "judge %s: the endpoint refused the system message; sent the scale in the user message",
+            label,
+        )
     if stats.changed:
         log.warning(
             "judge %s: skipped %d answer(s) to an older question text; "

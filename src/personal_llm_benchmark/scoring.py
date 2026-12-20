@@ -13,7 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from personal_llm_benchmark.answer import question_sha256
-from personal_llm_benchmark.judge import judge_input_sha256, load_judge_prompt, verdict_is_current
+from personal_llm_benchmark.judge import (
+    judge_input_sha256,
+    load_judge_prompt,
+    load_judge_system_prompt,
+    verdict_is_current,
+)
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
@@ -206,14 +211,15 @@ def build_summary(
     verdicts: Mapping[tuple[str, int], Mapping[str, Any]],
     samples: int,
     judge_prompt: str | None = None,
+    judge_system: str | None = None,
 ) -> Summary:
     """Build the summary from already-read records. No run files are touched.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
     ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, an answer
     counts only when it answered the current question text, and a verdict counts only
-    when it judged the current judge input (``judge.verdict_is_current``), rendered
-    from ``judge_prompt`` (default: the shipped prompt).
+    when it judged the current judge input (``judge.verdict_is_current``), made of
+    ``judge_system`` and ``judge_prompt`` (default: the shipped prompts).
 
     An item is judged only when samples ``0 .. samples-1`` all have a current ``ok``
     verdict; its score is their mean, and samples beyond them are ignored. An item
@@ -222,6 +228,7 @@ def build_summary(
     if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
         raise ValueError("samples must be an integer >= 1")
     prompt = load_judge_prompt() if judge_prompt is None else judge_prompt
+    system = load_judge_system_prompt() if judge_system is None else judge_system
     samples_by_id: dict[str, dict[int, Mapping[str, Any]]] = {}
     for (item_id, sample), verdict in verdicts.items():
         samples_by_id.setdefault(item_id, {})[sample] = verdict
@@ -236,11 +243,16 @@ def build_summary(
             samples_by_id.get(question.id, {}),
             samples=samples,
             judge_prompt=prompt,
+            judge_system=system,
         )
         if item is None:
             unjudged.append(question.id)
             if _has_stale_verdict(
-                question, answers.get(question.id), samples_by_id.get(question.id, {}), prompt
+                question,
+                answers.get(question.id),
+                samples_by_id.get(question.id, {}),
+                prompt,
+                system,
             ):
                 stale.append(question.id)
         else:
@@ -274,6 +286,7 @@ def _has_stale_verdict(
     answer: Mapping[str, Any] | None,
     verdicts: Mapping[int, Mapping[str, Any]],
     judge_prompt: str,
+    judge_system: str,
 ) -> bool:
     """Whether an ok verdict judged this very answer, but with another judge input."""
     if answer is None or answer.get("status") != "ok":
@@ -282,7 +295,7 @@ def _has_stale_verdict(
     if not isinstance(candidate, str):
         return False
     candidate_sha = sha256_text(candidate)
-    input_sha = judge_input_sha256(question, candidate, judge_prompt)
+    input_sha = judge_input_sha256(question, candidate, judge_prompt, judge_system)
     return any(
         verdict.get("status") == "ok"
         and verdict.get("answer_sha256") == candidate_sha
@@ -298,6 +311,7 @@ def _judged_item(
     *,
     samples: int,
     judge_prompt: str,
+    judge_system: str,
 ) -> ItemResult | None:
     if answer is None or answer.get("status") != "ok":
         return None
@@ -308,7 +322,7 @@ def _judged_item(
     if not isinstance(candidate, str):
         return None
     candidate_sha = sha256_text(candidate)
-    input_sha = judge_input_sha256(question, candidate, judge_prompt)
+    input_sha = judge_input_sha256(question, candidate, judge_prompt, judge_system)
 
     judged: list[tuple[float, str]] = []
     for sample in range(samples):

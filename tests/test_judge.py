@@ -110,6 +110,10 @@ def has_schema(body: dict) -> bool:
     return body.get("response_format", {}).get("type") == "json_schema"
 
 
+def has_system(body: dict) -> bool:
+    return body["messages"][0]["role"] == "system"
+
+
 # --- prompt and parsing -------------------------------------------------------
 
 
@@ -488,12 +492,18 @@ async def test_400_that_is_not_about_the_schema_keeps_the_schema_on(tmp_path):
     stats = await judge_run(run, client, samples=1)
     await client.aclose()
 
-    assert (stats.ok, stats.errors, stats.json_schema_fallback) == (1, 1, False)
+    assert (stats.ok, stats.errors) == (1, 1)
+    assert (stats.json_schema_fallback, stats.system_message_fallback) == (False, False)
     first_item = [b for b in endpoint.requests if "Candidate one." in b["messages"][-1]["content"]]
-    # Tried once with the schema, once without; both refused.
-    assert [has_schema(b) for b in first_item] == [True, False]
+    # Tried in every form (schema on/off, system message on/off); all refused.
+    assert [(has_schema(b), has_system(b)) for b in first_item] == [
+        (True, True),
+        (False, True),
+        (True, False),
+        (False, False),
+    ]
     second_item = [b for b in endpoint.requests if "Candidate two." in b["messages"][-1]["content"]]
-    assert [has_schema(b) for b in second_item] == [True]
+    assert [(has_schema(b), has_system(b)) for b in second_item] == [(True, True)]
     record = verdicts(run)[(Q1, 0)]
     assert record["status"] == "error"
     assert "400" in record["error"] or "context length" in record["error"]
@@ -550,3 +560,51 @@ async def test_parallelism_limits_samples_in_flight(tmp_path, parallelism):
 
     assert stats.ok == 6
     assert endpoint.max_in_flight == parallelism
+
+
+async def test_scale_moves_into_the_user_message_when_the_system_role_is_refused(tmp_path):
+    def handler(body, index):
+        if has_system(body):
+            return 400, error_body("system role not supported")
+        return 200, chat_completion(GOOD)
+
+    endpoint = FakeEndpoint(handler=handler)
+    client = make_client(endpoint)
+    questions = [make_question(Q1), make_question(Q2)]
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."}, questions)
+
+    stats = await judge_run(run, client, questions=questions, samples=2, parallelism=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.errors) == (4, 0)
+    assert (stats.json_schema_fallback, stats.system_message_fallback) == (False, True)
+    # Refused with and without the schema, then taken with the schema and no system
+    # message; that form is kept for the rest of the run.
+    forms = [(has_schema(b), has_system(b)) for b in endpoint.requests]
+    assert forms == [(True, True), (False, True)] + [(True, False)] * 4
+    user = endpoint.requests[-1]["messages"][0]
+    assert user["role"] == "user"
+    assert user["content"].startswith(load_judge_system_prompt().rstrip() + "\n\n")
+    # The verdict hash does not depend on how the scale was sent.
+    record = verdicts(run)[(Q1, 0)]
+    assert record["judge_input_sha256"] == judge_input_sha256(questions[0], "Candidate one.")
+
+
+async def test_schema_and_system_message_both_dropped_when_both_are_refused(tmp_path):
+    def handler(body, index):
+        if has_system(body) or has_schema(body):
+            return 400, error_body("not supported")
+        return 200, chat_completion(GOOD)
+
+    endpoint = FakeEndpoint(handler=handler)
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate one."})
+
+    stats = await judge_run(run, client, questions=[make_question(Q1)], samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.json_schema_fallback, stats.system_message_fallback) == (
+        1,
+        True,
+        True,
+    )

@@ -205,11 +205,15 @@ The response must match this schema, requested through
 - `score` must be a finite number with `0.0 < score < 1.0`. Anything else,
   or output that isn't valid JSON for the schema, counts as a failed attempt
   and is retried within the retry budget.
-- If an endpoint rejects `json_schema` (HTTP 400 or 422), that item is tried
-  once more asking for the same JSON in plain text and parsing the first JSON
-  object in the reply. Only if that works does the rest of the run use plain
-  text; otherwise the 400 had another cause (say, a too-long prompt), and the
-  original error is recorded.
+- If an endpoint refuses a request (HTTP 400 or 422), it may not take
+  `json_schema` or the system message. The item is tried again in plainer
+  forms, in this order: without the schema (asking for the same JSON in plain
+  text and parsing the first JSON object in the reply), then with the scale
+  at the top of the user message instead of a system message, then both. The
+  first form the endpoint takes is used for the rest of the run. If every
+  form is refused, the 400 had another cause (say, a too-long prompt), and the
+  first error is recorded. How the scale is sent does not change
+  `judge_input_sha256`.
 - Each sample is one line in `verdicts.jsonl`, keyed by `(id, sample)`:
 
 ```json

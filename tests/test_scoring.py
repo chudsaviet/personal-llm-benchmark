@@ -235,7 +235,7 @@ def _verdict(item_id, sample, score, reasoning="judge reasoning"):
     }
 
 
-def _build(questions, answers, verdicts, threshold=0.3, samples=1):
+def _build(questions, answers, verdicts, threshold=0.3, samples=1, judge_system=None):
     return build_summary(
         run={"name": "run"},
         judge_label=JUDGE,
@@ -244,6 +244,7 @@ def _build(questions, answers, verdicts, threshold=0.3, samples=1):
         answers=answers,
         verdicts=verdicts,
         samples=samples,
+        judge_system=judge_system,
     )
 
 
@@ -312,3 +313,16 @@ def test_verdict_for_another_judge_input_is_not_used():
     assert summary.incomplete is True
     assert summary.stale_ids == (q.id,)  # so the report can say why
     assert _build([q], answers, {}).stale_ids == ()  # never judged: not stale
+
+
+def test_custom_judge_system_text_is_used_for_the_judge_input():
+    from personal_llm_benchmark.judge import judge_input_sha256
+
+    q = question(0)
+    custom = judge_input_sha256(q, CANDIDATE_TEXT, system="Made-up scale.")
+    answers = {q.id: _answer()}
+    verdicts = {(q.id, 0): {**_verdict(q.id, 0, 0.9), "judge_input_sha256": custom}}
+
+    assert _build([q], answers, verdicts).items == ()  # shipped system text: stale
+    summary = _build([q], answers, verdicts, judge_system="Made-up scale.")
+    assert summary.items[0].score == pytest.approx(0.9)

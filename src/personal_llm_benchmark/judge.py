@@ -39,16 +39,17 @@ JUDGE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-# HTTP statuses that mean the endpoint does not accept the request's response_format.
-_SCHEMA_REJECTED_STATUSES = (400, 422)
+# HTTP statuses that may mean the endpoint does not accept the request's form: its
+# response_format, or its system message.
+_REJECTED_STATUSES = (400, 422)
 
 
 class VerdictError(Exception):
     """The judge's reply is not a valid verdict. Messages never include reply text."""
 
 
-class _SchemaRejected(Exception):
-    """The endpoint answered a json_schema request with 400/422: maybe the schema."""
+class _Rejected(Exception):
+    """The endpoint answered with 400/422: maybe the schema or the system message."""
 
     def __init__(self, error: ClientError) -> None:
         super().__init__(str(error))
@@ -69,6 +70,7 @@ class JudgeStats:
     errors: int = 0
     changed: int = 0  # answers to an older question text, not judged
     json_schema_fallback: bool = False
+    system_message_fallback: bool = False  # the scale went into the user message
 
 
 def _load_prompt(name: str) -> str:
@@ -97,8 +99,16 @@ def judge_prompt_sha256() -> str:
     return sha256_text(_join_for_hash(load_judge_system_prompt(), load_judge_prompt()))
 
 
-def judge_messages(system: str, user: str) -> list[dict[str, str]]:
-    """The messages of one judge call: the scale as system message, then the item."""
+def judge_messages(
+    system: str, user: str, *, use_system_message: bool = True
+) -> list[dict[str, str]]:
+    """The messages of one judge call: the scale as system message, then the item.
+
+    Without ``use_system_message`` (for endpoints that refuse the system role) there is
+    one user message: the scale, a blank line, then the item.
+    """
+    if not use_system_message:
+        return [{"role": "user", "content": f"{system.rstrip()}\n\n{user}"}]
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -109,7 +119,8 @@ def judge_input_sha256(
     system: str | None = None,
 ) -> str:
     """Hash of everything the judge is given for one item: the system message and the
-    rendered user message. A change to either makes earlier verdicts stale."""
+    rendered user message. A change to either makes earlier verdicts stale. It does
+    not depend on whether the scale is sent as a system message or in the user one."""
     system = load_judge_system_prompt() if system is None else system
     return sha256_text(_join_for_hash(system, render_judge_prompt(question, candidate, prompt)))
 
@@ -184,14 +195,15 @@ async def judge_one(
     system_text: str,
     params: Mapping[str, Any],
     use_json_schema: bool = True,
+    use_system_message: bool = True,
     attempts: int = 1,
 ) -> JudgeCall:
     """Ask the judge once per attempt, up to ``attempts`` times, until the reply is valid.
 
-    With ``use_json_schema`` the request carries the JSON schema as response_format.
-    A 400/422 for that request raises _SchemaRejected, so the caller can try the item
-    without the schema. Invalid replies are retried; when they run out, VerdictError
-    is raised.
+    With ``use_json_schema`` the request carries the JSON schema as response_format;
+    with ``use_system_message`` the scale goes in a system message (``judge_messages``).
+    A 400/422 raises _Rejected, so the caller can try the item in a plainer form.
+    Invalid replies are retried; when they run out, VerdictError is raised.
     """
     request_params: dict[str, Any] = dict(params)
     if use_json_schema:
@@ -199,14 +211,14 @@ async def judge_one(
             "type": "json_schema",
             "json_schema": {"name": "judge_verdict", "schema": JUDGE_SCHEMA, "strict": True},
         }
-    messages = judge_messages(system_text, prompt_text)
+    messages = judge_messages(system_text, prompt_text, use_system_message=use_system_message)
     failure = "no attempt made"
     for _ in range(attempts):
         try:
             result = await client.chat(model=model.model, messages=messages, params=request_params)
         except ClientError as exc:
-            if use_json_schema and exc.status_code in _SCHEMA_REJECTED_STATUSES:
-                raise _SchemaRejected(exc) from exc
+            if exc.status_code in _REJECTED_STATUSES:
+                raise _Rejected(exc) from exc
             raise
         try:
             score, reasoning = parse_verdict(result.answer)
@@ -219,11 +231,34 @@ async def judge_one(
 
 @dataclass
 class _Mode:
-    """Shared by all judging tasks of one run: whether json_schema is still tried,
-    and how many of the run's ``total`` judge calls are done (for progress logs)."""
+    """Shared by all judging tasks of one run: whether json_schema and the system
+    message are still tried, and how many of the run's ``total`` judge calls are done
+    (for progress logs)."""
 
     use_json_schema: bool = True
-    fallback: bool = False
+    use_system_message: bool = True
+    fallback: bool = False  # json_schema switched off
+    system_fallback: bool = False  # system message switched off
+
+    def forms(self) -> list[tuple[bool, bool]]:
+        """The request forms (use_json_schema, use_system_message) left to try, the
+        current one first: drop the schema, then the system message, then both."""
+        order = [(True, True), (False, True), (True, False), (False, False)]
+        return [
+            (schema, system)
+            for schema, system in order
+            if schema <= self.use_json_schema and system <= self.use_system_message
+        ]
+
+    def settle(self, use_json_schema: bool, use_system_message: bool) -> None:
+        """The endpoint took a request in this form: keep using it for the run."""
+        if self.use_json_schema and not use_json_schema:
+            self.use_json_schema = False
+            self.fallback = True
+        if self.use_system_message and not use_system_message:
+            self.use_system_message = False
+            self.system_fallback = True
+
     total: int = 0
     done: int = 0
     eta: Eta | None = None
@@ -267,12 +302,13 @@ async def _judge_item(
     """Judge one sample, append its record, and return ``"ok"`` or ``"error"``.
 
     ``prompt`` is the rendered user message, ``system`` the system message, and
-    ``input_sha256`` the hash of both (``judge_input_sha256``). A 400/422 to a
-    json_schema request may mean the endpoint does not take the schema, or something
-    else (a too-long prompt). So the item is tried once more without the schema: only if
-    that succeeds is the schema switched off for the rest of the run. If the plain
-    request is refused too, the original error is kept; if it is taken but the reply is
-    no valid verdict, the schema is switched off and that verdict error is recorded.
+    ``input_sha256`` the hash of both (``judge_input_sha256``). A 400/422 may mean the
+    endpoint does not take the JSON schema or the system message, or something else (a
+    too-long prompt). So the item is tried again in plainer forms (``_Mode.forms``):
+    without the schema, then with the scale in the user message, then both. The first
+    form the endpoint takes is kept for the rest of the run, even if its reply is no
+    valid verdict (that verdict error is then recorded). If every form is refused, or a
+    plainer try fails otherwise, the first refusal is recorded.
     """
     base = {
         "id": question.id,
@@ -281,7 +317,7 @@ async def _judge_item(
         "judge_input_sha256": input_sha256,
     }
 
-    async def ask(use_json_schema: bool) -> JudgeCall:
+    async def ask(use_json_schema: bool, use_system_message: bool) -> JudgeCall:
         return await judge_one(
             client,
             judge_model,
@@ -289,29 +325,33 @@ async def _judge_item(
             system_text=system,
             params=judge.params,
             use_json_schema=use_json_schema,
+            use_system_message=use_system_message,
             attempts=retry.attempts,
         )
 
     error: Exception | None = None
-    try:
-        call = await ask(mode.use_json_schema)
-    except _SchemaRejected as rejected:
+    refusal: ClientError | None = None  # the first 400/422 for this item
+    call: JudgeCall | None = None
+    for use_json_schema, use_system_message in mode.forms():
         try:
-            call = await ask(False)
-        except ClientError:
-            error = rejected.error  # rejected without the schema too: not the schema
+            call = await ask(use_json_schema, use_system_message)
+        except _Rejected as rejected:
+            refusal = refusal or rejected.error
+            continue
+        except ClientError as exc:
+            # After a refusal the refusal is the cause worth recording, not this.
+            error = refusal or exc
+            break
         except VerdictError as exc:
-            # The endpoint took the plain request, so the schema was what it refused;
-            # the reply itself was unusable, and that is the error worth recording.
-            mode.use_json_schema = False
-            mode.fallback = True
+            # The endpoint took this form; the reply itself was unusable.
+            mode.settle(use_json_schema, use_system_message)
             error = exc
-        else:
-            mode.use_json_schema = False
-            mode.fallback = True
-    except (ClientError, VerdictError) as exc:
-        error = exc
-    if error is not None:
+            break
+        mode.settle(use_json_schema, use_system_message)
+        break
+    else:
+        error = refusal  # every form refused: not the form
+    if error is not None or call is None:
         append_jsonl(
             verdict_path, {**base, "status": "error", "error": str(error), "finished_at": _now()}
         )
@@ -441,4 +481,5 @@ async def run_judgments(
     stats.ok = outcomes.count("ok")
     stats.errors = outcomes.count("error")
     stats.json_schema_fallback = mode.fallback
+    stats.system_message_fallback = mode.system_fallback
     return stats
