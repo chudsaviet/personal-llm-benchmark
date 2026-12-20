@@ -163,9 +163,6 @@ async def run_answers(
             await _answer_one(question, current_hash)
 
     async def _answer_one(question: Question, current_hash: str) -> None:
-        # Names only at DEBUG (--verbose). Question text is never logged
-        # (ARCHITECTURE.md, Privacy).
-        log.debug("asking %s (%s)", question.id, question.name)
         try:
             result: ChatResult = await client.chat(
                 model=model.model,
