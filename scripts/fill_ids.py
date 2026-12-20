@@ -63,7 +63,8 @@ def fill(path):
     text = path.read_text(encoding="utf-8")
     before = items_of(yaml.safe_load(text), path)
     targets = [
-        i for i, item in enumerate(before)
+        i
+        for i, item in enumerate(before)
         if isinstance(item, dict) and item.get("id") == PLACEHOLDER
     ]
     if not targets:
@@ -87,7 +88,7 @@ def fill(path):
     after = items_of(yaml.safe_load(new_text), path)
     if len(after) != len(before):
         raise FillError(f"{path}: item count changed. File left unchanged.")
-    for i, (old, new) in enumerate(zip(before, after)):
+    for i, (old, new) in enumerate(zip(before, after, strict=True)):
         if i in targets:
             expected = {**old, "id": new_ids[targets.index(i)]}
             if new != expected or not is_uuid4(new["id"]):
@@ -128,7 +129,10 @@ def main():
         description=f"Replace `id: {PLACEHOLDER}` in question files with random UUIDv4s."
     )
     parser.add_argument(
-        "paths", nargs="*", type=Path, default=[DEFAULT_PATH],
+        "paths",
+        nargs="*",
+        type=Path,
+        default=[DEFAULT_PATH],
         help=f"YAML files or directories (default: {DEFAULT_PATH})",
     )
     args = parser.parse_args()
@@ -145,8 +149,10 @@ def main():
         try:
             count = fill(path)
         except (FillError, yaml.YAMLError, OSError) as e:
-            print(f"error: {e}" if isinstance(e, FillError) else f"error: {path}: {e}",
-                  file=sys.stderr)
+            print(
+                f"error: {e}" if isinstance(e, FillError) else f"error: {path}: {e}",
+                file=sys.stderr,
+            )
             failed = True
             continue
         if count:

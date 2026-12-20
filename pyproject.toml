@@ -6,5 +6,35 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.15"
 dependencies = [
+    "openai>=3.74.1",
+    "python-dotenv>=1.2.4",
     "pyyaml>=6.0",
 ]
+
+[project.scripts]
+personal-llm-benchmark = "personal_llm_benchmark.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/personal_llm_benchmark"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
