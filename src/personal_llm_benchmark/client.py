@@ -30,8 +30,13 @@ class RetryPolicy:
 class ClientError(Exception):
     """A request failed for good: a non-retryable error, or retries ran out.
 
-    The message never includes prompt or answer text.
+    The message never includes prompt or answer text. ``status_code`` is the HTTP
+    status of a non-retryable 4xx reply, or None when retries ran out.
     """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -126,7 +131,8 @@ class ChatClient:
                 except openai.APIStatusError as exc:
                     if exc.status_code != 429 and exc.status_code < 500:
                         raise ClientError(
-                            f"model {model}: HTTP {exc.status_code}, not retried"
+                            f"model {model}: HTTP {exc.status_code}, not retried",
+                            status_code=exc.status_code,
                         ) from None
                     failure = f"HTTP {exc.status_code}"
                 else:

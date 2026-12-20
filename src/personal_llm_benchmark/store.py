@@ -18,6 +18,14 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def write_json_once(path: Path, data: dict[str, Any]) -> bool:
+    """Write ``data`` as JSON to ``path`` unless it already exists. Returns whether written."""
+    if Path(path).exists():
+        return False
+    _atomic_write_text(Path(path), json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return True
+
+
 def run_name(model_name: str, now: datetime | None = None) -> str:
     """Name of a new run directory: ``<UTC timestamp YYYY-MM-DDTHHMMSS>-<model name>``."""
     if not model_name or "/" in model_name or "\\" in model_name or model_name in (".", ".."):
