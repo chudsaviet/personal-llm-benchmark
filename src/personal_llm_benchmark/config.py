@@ -138,7 +138,7 @@ def _parse_endpoints(path: Path, value: Any) -> dict[str, Endpoint]:
 
 
 def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> dict[str, Model]:
-    mapping = _named_mapping(path, "models", value)
+    mapping = _named_mapping(path, "models", value, path_safe=True)
     models = {}
     for name, raw in mapping.items():
         where = f"models.{name}"
@@ -230,10 +230,20 @@ def _parse_retry(path: Path, value: Any) -> Retry:
 def _params(
     path: Path, where: str, value: Any, *, positive_temperature: bool = False
 ) -> dict[str, Any]:
-    """Validate a `params` mapping. Unknown parameter names pass through to the API."""
+    """Validate a `params` mapping. Unknown parameter names pass through to the API.
+
+    Names the client's SDK does not take as keywords are sent in the request body
+    (via ``extra_body``), so server-specific settings such as llama.cpp's ``top_k``
+    work.
+    """
     if value is None:
         return {}
     body = _mapping(path, f"{where}.params", value)
+    reserved = sorted(key for key in ("model", "messages") if key in body)
+    if reserved:
+        _fail(path, f"{where}.params", f"must not set {', '.join(reserved)}")
+    if "extra_body" in body and not isinstance(body["extra_body"], dict):
+        _fail(path, f"{where}.params", "extra_body must be a mapping")
     if "temperature" in body:
         temperature = body["temperature"]
         if positive_temperature:
@@ -278,13 +288,25 @@ def _mapping(path: Path, where: str, value: Any) -> Mapping[str, Any]:
     return value
 
 
-def _named_mapping(path: Path, where: str, value: Any) -> Mapping[str, Any]:
+def _named_mapping(
+    path: Path, where: str, value: Any, *, path_safe: bool = False
+) -> Mapping[str, Any]:
+    """A non-empty mapping keyed by names. ``path_safe`` names become directory names
+    (run directories, judge labels), so they must not hold a path separator or be
+    ``.`` or ``..``."""
     body = _mapping(path, where, value)
     if not body:
         _fail(path, where, "must define at least one entry")
     for name in body:
         if not isinstance(name, str) or not name.strip():
             _fail(path, where, f"names must be non-empty strings, got {name!r}")
+        if path_safe and ("/" in name or "\\" in name or name in (".", "..")):
+            _fail(
+                path,
+                where,
+                f"name {name!r} cannot be used as a directory name "
+                "(no '/' or '\\', not '.' or '..')",
+            )
     return body
 
 

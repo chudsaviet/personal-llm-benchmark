@@ -225,6 +225,33 @@ def test_unknown_param_names_pass_through(tmp_path):
     assert config.models["big-hosted"].params == {"max_tokens": 4096, "top_p": 0.9}
 
 
+@pytest.mark.parametrize("name", ["org/qwen", "org\\qwen", ".", ".."])
+def test_model_names_must_be_usable_as_directory_names(tmp_path, name):
+    text = edit("  big-hosted:\n", f"  '{name}':\n")
+    text = edit("model: big-hosted\n  samples", f"model: '{name}'\n  samples", text)
+    with pytest.raises(ConfigError, match="models: name .* cannot be used as a directory name"):
+        load_config(write(tmp_path, text))
+
+
+@pytest.mark.parametrize("key", ["model", "messages"])
+def test_params_must_not_set_model_or_messages(tmp_path, key):
+    text = edit("params: {max_tokens: 4096}", f"params: {{max_tokens: 4096, {key}: x}}")
+    with pytest.raises(ConfigError, match=f"models.big-hosted.params: must not set {key}"):
+        load_config(write(tmp_path, text))
+
+
+def test_params_extra_body_must_be_mapping(tmp_path):
+    text = edit("params: {max_tokens: 4096}", "params: {extra_body: [1]}")
+    with pytest.raises(ConfigError, match="extra_body must be a mapping"):
+        load_config(write(tmp_path, text))
+
+
+def test_model_name_with_dots_inside_is_accepted(tmp_path):
+    text = edit("  big-hosted:\n", "  qwen-3.5:\n")
+    text = edit("model: big-hosted\n  samples", "model: qwen-3.5\n  samples", text)
+    assert "qwen-3.5" in load_config(write(tmp_path, text)).models
+
+
 def test_judge_model_must_exist_in_models(tmp_path):
     text = edit("model: big-hosted\n  samples", "model: ghost\n  samples")
     with pytest.raises(ConfigError, match="judge: model 'ghost' is not defined in models"):

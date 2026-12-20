@@ -116,6 +116,32 @@ def test_changed_question_exits_1_until_reanswered(tmp_path, fake, capsys):
     assert records[-1]["id"] == cli.load_questions(questions)[0].id
 
 
+def test_judge_skips_answers_to_changed_questions_and_report_needs_all_samples(
+    tmp_path, fake, capsys
+):
+    config, questions = write_project(tmp_path)
+    assert main(["run", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+    requests_before = len(fake.requests)
+    capsys.readouterr()
+
+    (questions / "made-up.yaml").write_text(
+        questions_text({0: "Q alpha? edited"}), encoding="utf-8"
+    )
+    assert main(["judge", *_args(config, questions, "--run", str(run_dir))]) == 0
+    captured = capsys.readouterr()
+    assert len(fake.requests) == requests_before  # nothing judged again
+    assert "older question text" in captured.err
+
+    assert main(["report", *_args(config, questions, "--run", str(run_dir))]) == 0
+    assert "3 of 4 items judged" in capsys.readouterr().out
+
+    # The run was judged with 3 samples; asking for 4 leaves every item short of one.
+    # (Without --samples, report uses the count the run was judged with.)
+    assert main(["report", *_args(config, questions, "--run", str(run_dir), "--samples", "4")]) == 0
+    assert "0 of 4 items judged" in capsys.readouterr().out
+
+
 def test_compare_refuses_run_without_summary(tmp_path, fake, capsys):
     config, questions = write_project(tmp_path)
     assert main(["answer", *_args(config, questions, "--model", "under")]) == 0
@@ -170,3 +196,19 @@ def test_answer_on_run_with_other_model_exits_2(tmp_path, fake, capsys):
     assert code == 2
     assert "does not match" in capsys.readouterr().err
     assert len(fake.requests) == requests_before
+
+
+def test_report_uses_the_sample_count_the_run_was_judged_with(tmp_path, fake, capsys):
+    config, questions = write_project(tmp_path)  # the config asks for 3 samples
+    assert main(["answer", *_args(config, questions, "--model", "under")]) == 0
+    run_dir = next((tmp_path / "runs").iterdir())
+    run_args = _args(config, questions, "--run", str(run_dir))
+    assert main(["judge", *run_args, "--samples", "1"]) == 0
+    capsys.readouterr()
+
+    assert main(["report", *run_args]) == 0
+    assert "all 4 items judged" in capsys.readouterr().out
+
+    # An explicit --samples still wins.
+    assert main(["report", *run_args, "--samples", "3"]) == 0
+    assert "0 of 4 items judged" in capsys.readouterr().out

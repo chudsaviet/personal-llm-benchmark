@@ -173,7 +173,9 @@ record has `"status": "error"` and an error message instead of the answer.
 
 ### judge
 
-For each successful answer, the judge is called `samples` times. Each call
+For each successful answer to the current question text, the judge is called
+`samples` times. (Answers to an older question text are skipped and counted, as
+`report` would not use their verdicts.) Each call
 gets the judge prompt (`prompts/judge.md`) with `context`, `question`, the
 reference `answer`, `judge_notes` and the candidate's answer, as FORMAT.md
 describes. The reference is a strong guide, not ground truth.
@@ -188,14 +190,23 @@ The response must match this schema, requested through
 - `score` must be a finite number with `0.0 < score < 1.0`. Anything else,
   or output that isn't valid JSON for the schema, counts as a failed attempt
   and is retried within the retry budget.
-- If an endpoint rejects `json_schema`, the judge falls back to asking for
-  the same JSON in plain text and parsing the first JSON object in the reply.
+- If an endpoint rejects `json_schema` (HTTP 400 or 422), that item is tried
+  once more asking for the same JSON in plain text and parsing the first JSON
+  object in the reply. Only if that works does the rest of the run use plain
+  text; otherwise the 400 had another cause (say, a too-long prompt), and the
+  original error is recorded.
 - Each sample is one line in `verdicts.jsonl`, keyed by `(id, sample)`:
 
 ```json
-{"id": "…", "sample": 0, "answer_sha256": "…", "status": "ok",
- "score": 0.72, "reasoning": "…", "usage": {…}, "finished_at": "…"}
+{"id": "…", "sample": 0, "answer_sha256": "…", "judge_input_sha256": "…",
+ "status": "ok", "score": 0.72, "reasoning": "…", "usage": {…}, "finished_at": "…"}
 ```
+
+`judge_input_sha256` is a hash of the filled-in judge prompt, so it changes
+when the candidate answer, `question`, `context`, the reference `answer`,
+`judge_notes` or `prompts/judge.md` change. A verdict counts as current only
+if both hashes match what they would be now. Verdicts written before
+`judge_input_sha256` existed lack it and are checked on `answer_sha256` alone.
 
 Verdicts go under `judgments/<judge-label>/`, where the label is the judge
 model's config name. Judging one run with two judges keeps both sets of
@@ -206,7 +217,11 @@ verdicts side by side.
 `report` reads the answers and one set of verdicts and computes:
 
 - **Item score:** the mean of that item's sample scores. Every sample is in
-  (0, 1), so the mean is too.
+  (0, 1), so the mean is too. Only samples `0` to `samples - 1` are used,
+  where `samples` is `--samples` if given, else the count the run was last
+  judged with (`judge.json`), else the config's. An item counts as judged
+  only when all of them have a current `ok` verdict; any other item is not
+  judged.
 - **Score:** the mean of item scores (DESCRIPTION.md).
 - **Failure rate:** the share of items whose item score is below
   `failure_threshold`.
@@ -249,7 +264,7 @@ personal/runs/2026-12-19T201500-qwen-local/
   answers.jsonl
   judgments/
     big-hosted/
-      judge.json               judge config snapshot and prompt hash
+      judge.json               judge config snapshot, prompt hash, latest samples
       verdicts.jsonl
   summary.json
   report.md
@@ -267,14 +282,18 @@ Running a stage again on the same run directory continues where it stopped:
 
 - `answer` skips items that already have an `ok` record. Items whose last
   record is an `error` are tried again.
-- `judge` skips `(id, sample)` pairs that already have an `ok` verdict. Raising
-  `samples` later only adds the missing samples.
+- `judge` skips `(id, sample)` pairs that already have a current `ok` verdict
+  (see judge). Raising `samples` later only adds the missing samples. A stale
+  verdict is judged again.
 - When reading, the last record for a key wins.
 - If a question's text changed since it was answered (its hash no longer
   matches), the stage stops and says so, rather than mixing old and new
   versions. `--reanswer-changed` answers those items again.
 - `report` works on incomplete runs too, but shows the coverage (for example
-  "182 of 200 items judged") and marks the result as incomplete.
+  "182 of 200 items judged") and marks the result as incomplete. An item with
+  fewer than `samples` current verdicts is not judged. If its verdicts judged
+  an older judge input (question, reference, `judge_notes` or judge prompt
+  changed), the terminal summary says so: judging again fixes it.
 
 ## Privacy
 

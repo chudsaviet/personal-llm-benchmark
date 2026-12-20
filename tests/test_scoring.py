@@ -111,7 +111,7 @@ def test_item_result_carries_samples_spread_and_texts():
         (q.id, 0): _verdict(q.id, 0, 0.4, reasoning="first"),
         (q.id, 1): _verdict(q.id, 1, 0.8, reasoning="second"),
     }
-    summary = _build([q], answers, verdicts)
+    summary = _build([q], answers, verdicts, samples=2)
     (item,) = summary.items
     assert item.sample_scores == (0.4, 0.8)
     assert item.score == pytest.approx(0.6)
@@ -165,6 +165,9 @@ def test_error_and_stale_verdicts_are_not_used():
     }
     summary = _build([q], answers, verdicts)
     assert summary.items[0].sample_scores == (0.9,)
+    # Sample 1 is stale and sample 2 failed, so two or three samples are not all judged.
+    for samples in (2, 3):
+        assert _build([q], answers, verdicts, samples=samples).items == ()
 
 
 def test_summarize_reads_last_record_wins(tmp_path):
@@ -178,7 +181,7 @@ def test_summarize_reads_last_record_wins(tmp_path):
     append_jsonl(verdicts_path, _verdict(q1.id, 0, 0.7))
     append_jsonl(verdicts_path, {"id": q2.id, "sample": 0, "status": "error", "error": "y"})
 
-    summary = summarize(run, [q1, q2], JUDGE, 0.3)
+    summary = summarize(run, [q1, q2], JUDGE, 0.3, samples=1)
     assert [item.id for item in summary.items] == [q1.id]
     assert summary.items[0].score == pytest.approx(0.7)
     assert summary.incomplete is True
@@ -232,7 +235,7 @@ def _verdict(item_id, sample, score, reasoning="judge reasoning"):
     }
 
 
-def _build(questions, answers, verdicts, threshold=0.3):
+def _build(questions, answers, verdicts, threshold=0.3, samples=1):
     return build_summary(
         run={"name": "run"},
         judge_label=JUDGE,
@@ -240,6 +243,7 @@ def _build(questions, answers, verdicts, threshold=0.3):
         questions=questions,
         answers=answers,
         verdicts=verdicts,
+        samples=samples,
     )
 
 
@@ -270,3 +274,41 @@ def test_repeated_tag_counts_an_item_once_in_its_group():
     assert coding.item_count == 2
     assert coding.score == pytest.approx(0.5)
     assert coding.failure_rate == pytest.approx(0.5)
+
+
+def test_item_needs_all_expected_samples_and_ignores_extra_ones():
+    full, partial = question(0), question(1)
+    answers = {full.id: _answer(), partial.id: _answer()}
+    verdicts = {
+        (full.id, 0): _verdict(full.id, 0, 0.2),
+        (full.id, 1): _verdict(full.id, 1, 0.4),
+        (full.id, 2): _verdict(full.id, 2, 0.9),  # from an earlier run with more samples
+        (partial.id, 0): _verdict(partial.id, 0, 0.8),
+        (partial.id, 2): _verdict(partial.id, 2, 0.8),  # sample 1 is missing
+    }
+    summary = _build([full, partial], answers, verdicts, samples=2)
+
+    assert [item.id for item in summary.items] == [full.id]
+    assert summary.items[0].sample_scores == (0.2, 0.4)
+    assert summary.unjudged_ids == (partial.id,)
+    assert summary.incomplete is True
+    with pytest.raises(ValueError):
+        _build([full], answers, verdicts, samples=0)
+
+
+def test_verdict_for_another_judge_input_is_not_used():
+    from personal_llm_benchmark.judge import render_judge_prompt
+
+    q = question(0)
+    current = sha256_text(render_judge_prompt(q, CANDIDATE_TEXT))
+    answers = {q.id: _answer()}
+    fresh = {(q.id, 0): {**_verdict(q.id, 0, 0.9), "judge_input_sha256": current}}
+    assert _build([q], answers, fresh).items[0].score == pytest.approx(0.9)
+
+    # Judged against an older reference answer (or judge prompt): stale.
+    stale = {(q.id, 0): {**_verdict(q.id, 0, 0.9), "judge_input_sha256": sha256_text("old")}}
+    summary = _build([q], answers, stale)
+    assert summary.items == ()
+    assert summary.incomplete is True
+    assert summary.stale_ids == (q.id,)  # so the report can say why
+    assert _build([q], answers, {}).stale_ids == ()  # never judged: not stale

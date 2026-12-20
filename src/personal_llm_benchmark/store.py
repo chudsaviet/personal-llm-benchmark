@@ -26,6 +26,23 @@ def write_json_once(path: Path, data: dict[str, Any]) -> bool:
     return True
 
 
+def update_json(path: Path, defaults: dict[str, Any], updates: dict[str, Any]) -> None:
+    """Write ``defaults`` to ``path`` if it does not exist yet, then set ``updates`` in it."""
+    path = Path(path)
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else dict(defaults)
+    data.update(updates)
+    _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    """The JSON object in ``path``, or None if the file does not exist."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
+
+
 def run_name(model_name: str, now: datetime | None = None) -> str:
     """Name of a new run directory: ``<UTC timestamp YYYY-MM-DDTHHMMSS>-<model name>``."""
     if not model_name or "/" in model_name or "\\" in model_name or model_name in (".", ".."):

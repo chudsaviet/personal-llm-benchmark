@@ -100,7 +100,9 @@ Completions API, so the benchmark talks to it directly.
    ```
 
 Useful options: `--tag coding` to limit questions by tag, `--limit 20` to try
-a few first, and `--samples 1` for a cheaper judge. Each stage can also run
+a few first, and `--samples 1` for a cheaper judge (`report` then expects as
+many verdicts per item as the run was last judged with).
+Each stage can also run
 alone (`answer`, `judge`, `report`), on a new run or on an existing one with
 `--run DIR`; see `--help`. A stage on an existing run covers only that run's
 items. After you edit a question, `answer --run DIR --reanswer-changed`

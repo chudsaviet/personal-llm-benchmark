@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from helpers import BASE_URL, FakeEndpoint, chat_completion, error_body
 
+from personal_llm_benchmark.answer import question_sha256
 from personal_llm_benchmark.client import ChatClient, RetryPolicy
 from personal_llm_benchmark.config import Judge, Model
 from personal_llm_benchmark.judge import (
@@ -12,6 +13,7 @@ from personal_llm_benchmark.judge import (
     judge_prompt_sha256,
     load_judge_prompt,
     parse_verdict,
+    render_judge_prompt,
     run_judgments,
 )
 from personal_llm_benchmark.questions import Question
@@ -53,8 +55,15 @@ def make_client(endpoint: FakeEndpoint, retry: RetryPolicy = FAST) -> ChatClient
     )
 
 
-def make_run(tmp_path: Path, answers: dict[str, str | None]) -> RunDir:
-    """A run whose answers.jsonl holds an ok record per id (None means an error record)."""
+def make_run(
+    tmp_path: Path, answers: dict[str, str | None], questions: list[Question] | None = None
+) -> RunDir:
+    """A run whose answers.jsonl holds an ok record per id (None means an error record).
+
+    Each ok record answered the current text of its question in ``questions``
+    (default: ``make_question(id)``).
+    """
+    by_id = {q.id: q for q in questions or []}
     run = RunDir.create(tmp_path / "runs", "run", {"schema_version": 1})
     for qid, text in answers.items():
         if text is None:
@@ -69,7 +78,7 @@ def make_run(tmp_path: Path, answers: dict[str, str | None]) -> RunDir:
                     "id": qid,
                     "status": "ok",
                     "answer": text,
-                    "question_sha256": "0" * 64,
+                    "question_sha256": question_sha256(by_id.get(qid) or make_question(qid)),
                     "finished_at": "x",
                 },
             )
@@ -292,7 +301,12 @@ async def test_ok_verdicts_for_a_replaced_answer_are_judged_again(tmp_path):
     # The item is answered again (for example with --reanswer-changed).
     append_jsonl(
         run.answers_path,
-        {"id": Q1, "status": "ok", "answer": "New candidate.", "question_sha256": "1" * 64},
+        {
+            "id": Q1,
+            "status": "ok",
+            "answer": "New candidate.",
+            "question_sha256": question_sha256(questions[0]),
+        },
     )
     stats = await judge_run(run, client, questions=questions, samples=2)
     await client.aclose()
@@ -327,7 +341,7 @@ async def test_errors_are_recorded_not_ok_and_retried_on_resume(tmp_path):
     assert verdicts(run)[(Q1, 0)]["status"] == "ok"
 
 
-async def test_judge_json_is_written_once(tmp_path):
+async def test_judge_json_is_written_once_but_tracks_the_latest_samples(tmp_path):
     endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
     client = make_client(endpoint)
     run = make_run(tmp_path, {Q1: "Candidate."})
@@ -344,8 +358,9 @@ async def test_judge_json_is_written_once(tmp_path):
     )
     await client.aclose()
 
-    assert config_path.read_text(encoding="utf-8") == first_text
-    snapshot = json.loads(first_text)
+    snapshot = json.loads(config_path.read_text(encoding="utf-8"))
+    assert {**snapshot, "samples": 1} == json.loads(first_text)  # only samples changed
+    assert snapshot["samples"] == 2
     assert snapshot["label"] == "judge-a"
     assert snapshot["prompt_sha256"] == judge_prompt_sha256()
     assert snapshot["model"]["model"] == "fake-judge-model"
@@ -362,8 +377,8 @@ async def test_error_messages_contain_no_personal_text(tmp_path):
         handler=lambda body, i: (200, chat_completion(f"{secret_r} not a verdict"))
     )
     client = make_client(endpoint)
-    run = make_run(tmp_path, {Q1: f"{secret_a} body"})
     questions = [make_question(Q1, question=secret_q, judge_notes=secret_r)]
+    run = make_run(tmp_path, {Q1: f"{secret_a} body"}, questions)
 
     stats = await judge_run(
         run,
@@ -381,8 +396,117 @@ async def test_error_messages_contain_no_personal_text(tmp_path):
     # A refused request (not a schema problem): same check.
     endpoint = FakeEndpoint(handler=lambda body, i: (401, error_body(secret_q)))
     client = make_client(endpoint)
-    run = make_run(tmp_path / "second", {Q1: f"{secret_a} body"})
+    run = make_run(tmp_path / "second", {Q1: f"{secret_a} body"}, questions)
     await judge_run(run, client, questions=questions, samples=1)
     await client.aclose()
     message = verdicts(run)[(Q1, 0)]["error"]
     assert secret_q not in message and secret_a not in message
+
+
+# --- stale verdicts, changed questions, non-schema 400s -------------------------
+
+
+async def test_verdicts_record_judge_input_and_go_stale_when_the_reference_changes(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate."})
+    original = make_question(Q1)
+
+    await judge_run(run, client, questions=[original], samples=1)
+    record = verdicts(run)[(Q1, 0)]
+    assert record["judge_input_sha256"] == sha256_text(render_judge_prompt(original, "Candidate."))
+    assert record["judge_input_sha256"] == sha256_text(
+        endpoint.requests[0]["messages"][0]["content"]
+    )
+
+    # Same question text (so the answer stays current), but a corrected reference.
+    corrected = make_question(Q1, answer="Corrected made-up reference.")
+    stats = await judge_run(run, client, questions=[corrected], samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped) == (1, 0)
+    assert len(endpoint.requests) == 2
+    assert "Corrected made-up reference." in endpoint.requests[-1]["messages"][0]["content"]
+
+
+async def test_verdicts_without_judge_input_hash_are_kept(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate."})
+    # A verdict from before judge_input_sha256 was recorded.
+    append_jsonl(
+        run.judgments_path("judge-a"),
+        {
+            "id": Q1,
+            "sample": 0,
+            "answer_sha256": sha256_text("Candidate."),
+            "status": "ok",
+            "score": 0.5,
+            "reasoning": "r",
+        },
+    )
+    stats = await judge_run(run, client, questions=[make_question(Q1)], samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped) == (0, 1)
+    assert endpoint.requests == []
+
+
+async def test_answers_to_an_older_question_text_are_not_judged(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."})
+    edited = make_question(Q1, question="Edited made-up question?")
+
+    stats = await judge_run(run, client, questions=[edited, make_question(Q2)], samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.changed) == (1, 1)
+    assert len(endpoint.requests) == 1
+    assert "Candidate two." in endpoint.requests[0]["messages"][0]["content"]
+    assert (Q1, 0) not in verdicts(run)
+
+
+async def test_400_that_is_not_about_the_schema_keeps_the_schema_on(tmp_path):
+    def handler(body, index):
+        if "Candidate one." in body["messages"][0]["content"]:
+            return 400, error_body("context length exceeded")
+        return 200, chat_completion(GOOD)
+
+    endpoint = FakeEndpoint(handler=handler)
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."})
+
+    stats = await judge_run(run, client, samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.errors, stats.json_schema_fallback) == (1, 1, False)
+    first_item = [b for b in endpoint.requests if "Candidate one." in b["messages"][0]["content"]]
+    # Tried once with the schema, once without; both refused.
+    assert [has_schema(b) for b in first_item] == [True, False]
+    second_item = [b for b in endpoint.requests if "Candidate two." in b["messages"][0]["content"]]
+    assert [has_schema(b) for b in second_item] == [True]
+    record = verdicts(run)[(Q1, 0)]
+    assert record["status"] == "error"
+    assert "400" in record["error"] or "context length" in record["error"]
+
+
+async def test_plain_reply_that_is_no_verdict_still_switches_the_schema_off(tmp_path):
+    def handler(body, index):
+        if has_schema(body):
+            return 400, error_body("response_format not supported")
+        return 200, chat_completion("no json here")
+
+    endpoint = FakeEndpoint(handler=handler)
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."})
+
+    stats = await judge_run(run, client, samples=1)
+    await client.aclose()
+
+    assert stats.errors == 2 and stats.json_schema_fallback is True
+    # The endpoint refused the schema once; it is not sent again.
+    assert sum(has_schema(body) for body in endpoint.requests) == 1
+    record = verdicts(run)[(Q1, 0)]
+    assert record["status"] == "error"
+    assert "response_format" not in record["error"]  # the real cause: no valid verdict

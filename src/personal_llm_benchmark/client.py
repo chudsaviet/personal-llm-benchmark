@@ -3,18 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import random
 import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx2
 import openai
 from openai import AsyncOpenAI
+from openai.resources.chat.completions import AsyncCompletions
+
+if TYPE_CHECKING:
+    import httpx2
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+# Keyword arguments the SDK's create() takes. Any other param, such as a llama.cpp
+# sampler setting (top_k, min_p, ...), would raise TypeError there, so it goes in
+# extra_body, which the SDK merges into the request body as is.
+_SDK_CREATE_KWARGS = frozenset(
+    name
+    for name, parameter in inspect.signature(AsyncCompletions.create).parameters.items()
+    if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+) - {"extra_body"}
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
@@ -46,6 +58,22 @@ class ChatResult:
     usage: dict[str, int]
     latency_s: float
     served_model: str | None
+
+
+def _request_kwargs(params: dict[str, Any]) -> dict[str, Any]:
+    """Split ``params`` into create() keywords and an ``extra_body`` for the rest."""
+    kwargs: dict[str, Any] = {}
+    extra: dict[str, Any] = dict(params.get("extra_body") or {})
+    for name, value in params.items():
+        if name == "extra_body":
+            continue
+        if name in _SDK_CREATE_KWARGS:
+            kwargs[name] = value
+        else:
+            extra[name] = value
+    if extra:
+        kwargs["extra_body"] = extra
+    return kwargs
 
 
 def _to_result(response: Any, latency_s: float) -> ChatResult:
@@ -124,7 +152,7 @@ class ChatClient:
                 start = time.perf_counter()
                 try:
                     response = await self._client.chat.completions.create(
-                        model=model, messages=messages, **params
+                        model=model, messages=messages, **_request_kwargs(params)
                     )
                 except (openai.APITimeoutError, openai.APIConnectionError) as exc:
                     failure = f"{type(exc).__name__}"

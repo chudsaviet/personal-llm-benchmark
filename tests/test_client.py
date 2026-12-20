@@ -214,3 +214,29 @@ async def test_malformed_200_reply_raises_client_error_not_crash(body):
     assert excinfo.value.status_code is None
     assert "tea" not in str(excinfo.value)
     assert len(endpoint.requests) == 1
+
+
+async def test_params_unknown_to_the_sdk_reach_the_request_body():
+    endpoint = FakeEndpoint(script=[(200, chat_completion("Fine."))])
+    client = make_client(endpoint, [])
+    params = {
+        "temperature": 0.5,
+        "top_k": 40,
+        "min_p": 0.05,
+        "repeat_penalty": 1.1,
+        "cache_prompt": True,
+        "extra_body": {"mirostat": 2},
+    }
+
+    result = await client.chat(model="m", messages=MESSAGES, params=params)
+    await client.aclose()
+
+    assert result.answer == "Fine."
+    sent = endpoint.requests[0]
+    assert sent["temperature"] == 0.5
+    assert sent["top_k"] == 40
+    assert sent["min_p"] == 0.05
+    assert sent["repeat_penalty"] == 1.1
+    assert sent["cache_prompt"] is True
+    assert sent["mirostat"] == 2
+    assert "extra_body" not in sent

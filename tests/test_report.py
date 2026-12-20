@@ -68,6 +68,7 @@ def _summary(*, judged_second=True):
     }
     if judged_second:
         verdicts[(UUIDS[1], 0)] = _verdict(UUIDS[1], 0, 0.1, f"Made-up reasoning {HOSTILE}")
+        verdicts[(UUIDS[1], 1)] = _verdict(UUIDS[1], 1, 0.1, "Made-up reasoning two again")
     return build_summary(
         run={"name": "2026-12-19T201500-model"},
         judge_label=JUDGE,
@@ -75,6 +76,7 @@ def _summary(*, judged_second=True):
         questions=questions,
         answers=answers,
         verdicts=verdicts,
+        samples=2,
     )
 
 
@@ -142,6 +144,7 @@ def test_markdown_fence_is_longer_than_backticks_in_text():
                 "answer_sha256": sha256_text(fenced_text),
             }
         },
+        samples=1,
     )
     text = format_markdown(summary)
     assert "````text\n" + fenced_text + "\n````" in text
@@ -182,7 +185,7 @@ def test_write_reports_writes_three_files(tmp_path):
         },
     )
     append_jsonl(run.judgments_path(JUDGE), _verdict(UUIDS[0], 0, 0.6, "Made-up reasoning"))
-    summary = summarize(run, questions, JUDGE, 0.3)
+    summary = summarize(run, questions, JUDGE, 0.3, samples=1)
 
     write_reports(run, summary)
 
@@ -210,6 +213,7 @@ def test_markdown_keeps_names_with_newlines_on_one_line():
         questions=questions,
         answers={UUIDS[1]: {"status": "ok", "answer": f"Made-up candidate two {HOSTILE}"}},
         verdicts={(UUIDS[1], 0): _verdict(UUIDS[1], 0, 0.1, "r")},
+        samples=1,
     )
     text = format_markdown(summary)
     assert "### Made-up bad # not a heading\n" in text

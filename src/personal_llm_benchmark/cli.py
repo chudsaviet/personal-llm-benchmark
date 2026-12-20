@@ -53,7 +53,7 @@ from personal_llm_benchmark.questions import (
 from personal_llm_benchmark.report import format_terminal as format_summary
 from personal_llm_benchmark.report import write_reports
 from personal_llm_benchmark.scoring import Summary, summarize
-from personal_llm_benchmark.store import RunDir, read_jsonl_latest, run_name
+from personal_llm_benchmark.store import RunDir, read_json, read_jsonl_latest, run_name
 
 EXIT_OK = 0
 EXIT_STAGE_ERROR = 1
@@ -384,6 +384,13 @@ def _print_judge(label: str, stats: JudgeStats) -> None:
     print(
         f"judge {label}: {stats.ok} verdicts, {stats.skipped} already done, {stats.errors} failed"
     )
+    if stats.changed:
+        log.warning(
+            "judge %s: skipped %d answer(s) to an older question text; "
+            "use answer --reanswer-changed to answer them again",
+            label,
+            stats.changed,
+        )
 
 
 def _log_failures(run: RunDir, label: str, questions: Sequence[Question]) -> None:
@@ -404,13 +411,26 @@ def _log_failures(run: RunDir, label: str, questions: Sequence[Question]) -> Non
             )
 
 
-def _report(run: RunDir, setup: Setup) -> Summary:
+def _expected_samples(run: RunDir, config: Config, override: int | None) -> int:
+    """Verdicts each item needs: ``--samples``, else the count the run was last judged
+    with (``judge.json``), else the config's."""
+    if override is not None:
+        return override
+    recorded = read_json(run.judgments_path(config.judge.model).parent / "judge.json")
+    samples = None if recorded is None else recorded.get("samples")
+    if isinstance(samples, int) and not isinstance(samples, bool) and samples >= 1:
+        return samples
+    return config.judge.samples
+
+
+def _report(run: RunDir, setup: Setup, samples_override: int | None = None) -> Summary:
     config = setup.config
     summary = summarize(
         run,
         setup.questions,
         judge_label=config.judge.model,
         threshold=config.scoring.failure_threshold,
+        samples=_expected_samples(run, config, samples_override),
     )
     write_reports(run, summary)
     print(format_summary(summary), end="")
@@ -466,7 +486,7 @@ def _cmd_judge(args: argparse.Namespace) -> int:
 def _cmd_report(args: argparse.Namespace) -> int:
     run = _open_run(args.run)
     setup = _load_setup(args, run)
-    _report(run, setup)
+    _report(run, setup, args.samples)
     print(f"Run directory: {run.path}")
     return EXIT_OK
 

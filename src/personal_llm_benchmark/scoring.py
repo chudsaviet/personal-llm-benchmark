@@ -2,7 +2,8 @@
 
 The arithmetic (item score, overall score, failure rate, spread, breakdowns, coverage)
 is pure. ``summarize`` is the only function here that reads files; it reads them through
-``RunDir`` and then hands everything to ``build_summary``, which does no I/O.
+``RunDir`` and then hands everything to ``build_summary``, which reads nothing but the
+shipped judge prompt (when not given), to tell current verdicts from stale ones.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from personal_llm_benchmark.answer import question_sha256
+from personal_llm_benchmark.judge import load_judge_prompt, render_judge_prompt, verdict_is_current
 from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
@@ -111,6 +113,9 @@ class Summary:
     unjudged_ids: tuple[str, ...]
     by_tag: dict[str, GroupStats] = field(default_factory=dict)
     by_source: dict[str, GroupStats] = field(default_factory=dict)
+    # Unjudged items whose verdicts judged an older judge input: the question, its
+    # reference or notes, or the judge prompt changed since. Judging again fixes them.
+    stale_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Machine-readable form for summary.json: numbers and ids, no question or answer text."""
@@ -199,24 +204,45 @@ def build_summary(
     questions: Sequence[Question],
     answers: Mapping[str, Mapping[str, Any]],
     verdicts: Mapping[tuple[str, int], Mapping[str, Any]],
+    samples: int,
+    judge_prompt: str | None = None,
 ) -> Summary:
-    """Build the summary from already-read records. Pure: no files are touched.
+    """Build the summary from already-read records. No run files are touched.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
     ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, an answer
     counts only when it answered the current question text, and a verdict counts only
-    when it judged the candidate answer that is still current.
+    when it judged the current judge input (``judge.verdict_is_current``), rendered
+    from ``judge_prompt`` (default: the shipped prompt).
+
+    An item is judged only when samples ``0 .. samples-1`` all have a current ``ok``
+    verdict; its score is their mean, and samples beyond them are ignored. An item
+    with fewer is unjudged, which marks the run incomplete.
     """
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+        raise ValueError("samples must be an integer >= 1")
+    prompt = load_judge_prompt() if judge_prompt is None else judge_prompt
     samples_by_id: dict[str, dict[int, Mapping[str, Any]]] = {}
     for (item_id, sample), verdict in verdicts.items():
         samples_by_id.setdefault(item_id, {})[sample] = verdict
 
     items: list[ItemResult] = []
     unjudged: list[str] = []
+    stale: list[str] = []
     for question in questions:
-        item = _judged_item(question, answers.get(question.id), samples_by_id.get(question.id, {}))
+        item = _judged_item(
+            question,
+            answers.get(question.id),
+            samples_by_id.get(question.id, {}),
+            samples=samples,
+            judge_prompt=prompt,
+        )
         if item is None:
             unjudged.append(question.id)
+            if _has_stale_verdict(
+                question, answers.get(question.id), samples_by_id.get(question.id, {}), prompt
+            ):
+                stale.append(question.id)
         else:
             items.append(item)
 
@@ -239,13 +265,39 @@ def build_summary(
         unjudged_ids=tuple(unjudged),
         by_tag=breakdown(items, threshold, by="tags"),
         by_source=breakdown(items, threshold, by="source"),
+        stale_ids=tuple(stale),
+    )
+
+
+def _has_stale_verdict(
+    question: Question,
+    answer: Mapping[str, Any] | None,
+    verdicts: Mapping[int, Mapping[str, Any]],
+    judge_prompt: str,
+) -> bool:
+    """Whether an ok verdict judged this very answer, but with another judge input."""
+    if answer is None or answer.get("status") != "ok":
+        return False
+    candidate = answer.get("answer")
+    if not isinstance(candidate, str):
+        return False
+    candidate_sha = sha256_text(candidate)
+    input_sha = sha256_text(render_judge_prompt(question, candidate, judge_prompt))
+    return any(
+        verdict.get("status") == "ok"
+        and verdict.get("answer_sha256") == candidate_sha
+        and verdict.get("judge_input_sha256") not in (None, input_sha)
+        for verdict in verdicts.values()
     )
 
 
 def _judged_item(
     question: Question,
     answer: Mapping[str, Any] | None,
-    samples: Mapping[int, Mapping[str, Any]],
+    verdicts: Mapping[int, Mapping[str, Any]],
+    *,
+    samples: int,
+    judge_prompt: str,
 ) -> ItemResult | None:
     if answer is None or answer.get("status") != "ok":
         return None
@@ -256,15 +308,14 @@ def _judged_item(
     if not isinstance(candidate, str):
         return None
     candidate_sha = sha256_text(candidate)
+    input_sha = sha256_text(render_judge_prompt(question, candidate, judge_prompt))
 
     judged: list[tuple[float, str]] = []
-    for sample in sorted(samples):
-        verdict = samples[sample]
-        if verdict.get("status") != "ok" or verdict.get("answer_sha256") != candidate_sha:
-            continue
+    for sample in range(samples):
+        verdict = verdicts.get(sample)
+        if not verdict_is_current(verdict, candidate_sha, input_sha):
+            return None  # not fully judged
         judged.append((float(verdict["score"]), str(verdict.get("reasoning", ""))))
-    if not judged:
-        return None
 
     sample_scores = tuple(score for score, _ in judged)
     usage = answer.get("usage")
@@ -288,9 +339,16 @@ def _judged_item(
 
 
 def summarize(
-    run_dir: RunDir, questions: Iterable[Question], judge_label: str, threshold: float
+    run_dir: RunDir,
+    questions: Iterable[Question],
+    judge_label: str,
+    threshold: float,
+    samples: int,
 ) -> Summary:
-    """Read a run's answers and the verdicts of ``judge_label``, and summarize them."""
+    """Read a run's answers and the verdicts of ``judge_label``, and summarize them.
+
+    ``samples`` is the number of judge samples an item needs to count as judged.
+    """
     manifest = run_dir.read_manifest()
     run_info: dict[str, Any] = {"name": run_dir.path.name}
     for key in ("started_at", "model", "program_version"):
@@ -306,4 +364,5 @@ def summarize(
         questions=list(questions),
         answers=answers,
         verdicts=verdicts,
+        samples=samples,
     )

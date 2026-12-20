@@ -83,6 +83,11 @@ def format_terminal(summary: Summary) -> str:
     if summary.unjudged_ids:
         lines.append("")
         lines.append(f"Not judged: {len(summary.unjudged_ids)} item(s)")
+    if summary.stale_ids:
+        lines.append(
+            f"  {len(summary.stale_ids)} of them have verdicts for an older judge input"
+            " (question, reference, judge_notes or judge prompt changed): run judge again"
+        )
     return "\n".join(lines) + "\n"
 
 
