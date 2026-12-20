@@ -1,0 +1,27 @@
+# Personal data: never commit
+personal
+
+# macOS
+.DS_Store
+
+# Secrets (API keys)
+.env
+.env.*
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
