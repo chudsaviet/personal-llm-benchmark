@@ -50,6 +50,7 @@ class Judge:
 @dataclass(frozen=True)
 class Scoring:
     failure_threshold: float = 0.3
+    truncated_divisor: float = 2.0  # an answer cut off at max_tokens scores score / this
 
 
 @dataclass(frozen=True)
@@ -209,11 +210,16 @@ def _parse_scoring(path: Path, value: Any) -> Scoring:
     if value is None:
         return Scoring()
     body = _mapping(path, where, value)
-    _check_fields(path, where, body, required=(), optional=("failure_threshold",))
+    _check_fields(
+        path, where, body, required=(), optional=("failure_threshold", "truncated_divisor")
+    )
     threshold = body.get("failure_threshold", 0.3)
     if not _is_number(threshold) or not 0 < threshold < 1:
         _fail(path, where, "failure_threshold must be a number strictly between 0 and 1")
-    return Scoring(failure_threshold=float(threshold))
+    divisor = body.get("truncated_divisor", 2.0)
+    if not _is_number(divisor) or divisor <= 0:
+        _fail(path, where, "truncated_divisor must be a number greater than 0")
+    return Scoring(failure_threshold=float(threshold), truncated_divisor=float(divisor))
 
 
 def _parse_retry(path: Path, value: Any) -> Retry:

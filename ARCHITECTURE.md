@@ -115,6 +115,7 @@ judge:
 
 scoring:
   failure_threshold: 0.3
+  truncated_divisor: 2.0       # score of an answer cut off at max_tokens is divided by this
 
 parallelism:
   model: 1                     # in-flight calls to the model under test
@@ -182,9 +183,9 @@ For each question, in a new random order each run (`ask_order`):
 record has `"status": "error"` and an error message instead of the answer.
 
 A reply that stops because `max_tokens` ran out (`finish_reason` is `"length"`,
-often with an empty answer after long reasoning) is also an error record, with
-the usage and no answer. It is not judged, and the next run asks the question
-again.
+often with an empty answer after long reasoning) is saved as an ok record with
+`"truncated": true`, as it was cut. It is judged like any other answer; its
+item score is then divided by `scoring.truncated_divisor` (default 2.0).
 
 ### judge
 

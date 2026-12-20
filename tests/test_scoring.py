@@ -245,7 +245,7 @@ def _verdict(item_id, sample, score, reasoning="judge reasoning"):
     }
 
 
-def _build(questions, answers, verdicts, threshold=0.3, samples=1, judge_system=None):
+def _build(questions, answers, verdicts, threshold=0.3, samples=1, judge_system=None, divisor=2.0):
     return build_summary(
         run={"name": "run"},
         judge_label=JUDGE,
@@ -255,7 +255,33 @@ def _build(questions, answers, verdicts, threshold=0.3, samples=1, judge_system=
         verdicts=verdicts,
         samples=samples,
         judge_system=judge_system,
+        truncated_divisor=divisor,
     )
+
+
+def test_truncated_answer_is_judged_and_its_score_divided_by_the_divisor():
+    questions = [question(1)]
+    answers = {UUIDS[1]: {**_answer(), "id": UUIDS[1], "truncated": True}}
+    verdicts = {(UUIDS[1], 0): _verdict(UUIDS[1], 0, 0.8)}
+    summary = _build(questions, answers, verdicts)
+    assert summary.judged_items == 1
+    assert summary.items[0].score == pytest.approx(0.4)
+    assert summary.items[0].sample_scores == (0.8,)
+
+
+def test_truncated_divisor_is_configurable_and_complete_answers_are_not_divided():
+    questions = [question(1), question(2)]
+    answers = {
+        UUIDS[1]: {**_answer(), "id": UUIDS[1], "truncated": True},
+        UUIDS[2]: {**_answer(), "id": UUIDS[2]},
+    }
+    verdicts = {
+        (UUIDS[1], 0): _verdict(UUIDS[1], 0, 0.8),
+        (UUIDS[2], 0): _verdict(UUIDS[2], 0, 0.8),
+    }
+    summary = _build(questions, answers, verdicts, divisor=4.0)
+    scores = {item.id: item.score for item in summary.items}
+    assert scores == {UUIDS[1]: pytest.approx(0.2), UUIDS[2]: pytest.approx(0.8)}
 
 
 def test_answer_to_an_older_question_text_is_not_scored():

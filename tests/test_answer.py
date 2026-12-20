@@ -139,7 +139,7 @@ async def test_error_record_is_retried_on_next_run(run):
     assert answers(run)["a"]["answer"] == "Now fine."
 
 
-async def test_truncated_reply_is_an_error_and_is_asked_again(run):
+async def test_truncated_reply_is_saved_as_ok_and_marked(run):
     questions = [make_question("a")]
     # max_tokens ran out inside the reasoning: empty answer, finish_reason "length".
     cut = FakeEndpoint(
@@ -153,21 +153,21 @@ async def test_truncated_reply_is_an_error_and_is_asked_again(run):
     )
     await client.aclose()
 
-    assert (stats.ok, stats.errors) == (0, 1)
+    assert (stats.ok, stats.errors) == (1, 0)
     record = answers(run)["a"]
-    assert record["status"] == "error"
-    assert "max_tokens" in record["error"]
-    assert "answer" not in record
-    assert "Still thinking." not in json.dumps(record)
+    assert record["status"] == "ok"
+    assert record["truncated"] is True
+    assert record["answer"] == ""
+    assert record["reasoning"] == "Still thinking."
 
-    working = FakeEndpoint(script=[(200, chat_completion("Done."))])
-    client = make_client(working)
-    stats = await run_answers(
-        run=run, questions=questions, model_name="u", model=MODEL, client=client
-    )
+
+async def test_complete_reply_is_not_marked_truncated(run):
+    questions = [make_question("a")]
+    client = make_client(FakeEndpoint(script=[(200, chat_completion("Done."))]))
+    await run_answers(run=run, questions=questions, model_name="u", model=MODEL, client=client)
     await client.aclose()
 
-    assert (stats.ok, stats.errors) == (1, 0)
+    assert "truncated" not in answers(run)["a"]
     assert answers(run)["a"]["answer"] == "Done."
 
 

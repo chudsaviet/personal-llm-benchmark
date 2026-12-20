@@ -222,8 +222,12 @@ def build_summary(
     samples: int,
     judge_prompt: str | None = None,
     judge_system: str | None = None,
+    truncated_divisor: float = 2.0,
 ) -> Summary:
     """Build the summary from already-read records. No run files are touched.
+
+    An answer cut off at max_tokens (``truncated`` in its record) is judged like any
+    other, and its item score is divided by ``truncated_divisor``.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
     ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, an answer
@@ -254,6 +258,7 @@ def build_summary(
             samples=samples,
             judge_prompt=prompt,
             judge_system=system,
+            truncated_divisor=truncated_divisor,
         )
         if item is None:
             unjudged.append(question.id)
@@ -323,6 +328,7 @@ def _judged_item(
     samples: int,
     judge_prompt: str,
     judge_system: str,
+    truncated_divisor: float = 2.0,
 ) -> ItemResult | None:
     if answer is None or answer.get("status") != "ok":
         return None
@@ -356,7 +362,7 @@ def _judged_item(
         candidate=candidate,
         reasoning=tuple(reasoning for _, reasoning in judged),
         sample_scores=sample_scores,
-        score=item_score(sample_scores),
+        score=item_score(sample_scores) / (truncated_divisor if answer.get("truncated") else 1.0),
         spread=spread(sample_scores),
         tokens=_tokens(usage if isinstance(usage, Mapping) else None),
         latency_s=float(latency) if isinstance(latency, int | float) else None,
@@ -379,6 +385,7 @@ def summarize(
     judge_label: str,
     threshold: float,
     samples: int,
+    truncated_divisor: float = 2.0,
 ) -> Summary:
     """Read a run's answers and the verdicts of ``judge_label``, and summarize them.
 
@@ -394,4 +401,5 @@ def summarize(
         answers=answers,
         verdicts=verdicts,
         samples=samples,
+        truncated_divisor=truncated_divisor,
     )

@@ -184,28 +184,10 @@ async def run_answers(
             stats.errors += 1
             progress(question, f"failed: {exc}", ok=False)
             return
-        if result.finish_reason == "length":
-            # max_tokens ran out, often inside the model's reasoning, so the reply is
-            # cut short or empty. Record it as an error: it is not judged or scored, and
-            # a later run answers the question again.
-            message = (
-                "reply cut off at max_tokens (finish_reason=length); "
-                "raise max_tokens for this model"
-            )
-            append_jsonl(
-                run.answers_path,
-                {
-                    "id": question.id,
-                    "question_sha256": current_hash,
-                    "status": "error",
-                    "error": message,
-                    "usage": result.usage,
-                    "finished_at": _now_utc(),
-                },
-            )
-            stats.errors += 1
-            progress(question, f"failed: {message}", ok=False)
-            return
+        # finish_reason "length" means max_tokens ran out, often inside the model's
+        # reasoning, so the reply may be cut short or empty. It is still saved as ok and
+        # judged as it is; scoring divides its score by the truncation coefficient.
+        truncated = result.finish_reason == "length"
         record: dict[str, Any] = {
             "id": question.id,
             "question_sha256": current_hash,
@@ -217,10 +199,15 @@ async def run_answers(
             "served_model": result.served_model,
             "finished_at": _now_utc(),
         }
+        if truncated:
+            record["truncated"] = True
         append_jsonl(run.answers_path, record)
         stats.ok += 1
         log.debug("answer to %s:\n%s", question.id, indent(result.answer))
-        progress(question, f"answered in {result.latency_s:.1f}s")
+        if truncated:
+            progress(question, f"cut off at max_tokens after {result.latency_s:.1f}s")
+        else:
+            progress(question, f"answered in {result.latency_s:.1f}s")
 
     await asyncio.gather(*(answer_one(q, h) for q, h in pending))
     return stats

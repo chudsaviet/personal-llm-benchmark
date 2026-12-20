@@ -283,7 +283,7 @@ def config_snapshot(config: Config) -> dict[str, Any]:
             "samples": config.judge.samples,
             "params": dict(config.judge.params),
         },
-        "scoring": {"failure_threshold": config.scoring.failure_threshold},
+        "scoring": asdict(config.scoring),
         "retry": asdict(config.retry),
         "parallelism": asdict(config.parallelism),
     }
@@ -483,6 +483,7 @@ def _report(run: RunDir, setup: Setup, samples_override: int | None = None) -> S
         judge_label=config.judge.model,
         threshold=config.scoring.failure_threshold,
         samples=_expected_samples(run, config, samples_override),
+        truncated_divisor=config.scoring.truncated_divisor,
     )
     write_reports(run, summary)
     print(format_summary(summary), end="")
@@ -704,6 +705,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 samples=samples,
                 judge_prompt=judge_prompt,
                 judge_system=judge_system,
+                truncated_divisor=config.scoring.truncated_divisor,
             )
             print(
                 _question_line(

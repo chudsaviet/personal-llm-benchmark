@@ -286,6 +286,17 @@ def test_judge_params_without_temperature_are_rejected(tmp_path):
         load_config(write(tmp_path, text))
 
 
+def test_truncated_divisor_defaults_to_two_and_must_be_positive(tmp_path):
+    config = load_config(write(tmp_path, VALID))
+    assert config.scoring.truncated_divisor == 2.0
+    text = edit("failure_threshold: 0.3", "failure_threshold: 0.3\n  truncated_divisor: 4")
+    assert load_config(write(tmp_path, text)).scoring.truncated_divisor == 4.0
+    for bad in ("0", "-1", "true", "'2'"):
+        text = edit("failure_threshold: 0.3", f"failure_threshold: 0.3\n  truncated_divisor: {bad}")
+        with pytest.raises(ConfigError, match="truncated_divisor must be a number greater than 0"):
+            load_config(write(tmp_path, text))
+
+
 @pytest.mark.parametrize("value", ["0", "1", "1.2", "-0.1", "'0.3'"])
 def test_failure_threshold_must_be_strictly_between_zero_and_one(tmp_path, value):
     text = edit("failure_threshold: 0.3", f"failure_threshold: {value}")
