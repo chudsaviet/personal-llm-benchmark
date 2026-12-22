@@ -249,7 +249,10 @@ def test_items_csv_quotes_names_blanks_unknown_latency_and_flags_truncation():
     assert rows[0]["latency_s"] == ""
     assert rows[0]["model"] == ""  # not in the run info
     assert rows[0]["truncated"] == "true"
-    assert float(rows[0]["score"]) == 0.25  # 0.5 divided by the default divisor of 2
+    assert float(rows[0]["score"]) == 0.01  # a non-answer: its verdict is ignored
+    assert rows[0]["sample_scores"] == ""
+    assert "0.010 (not judged: cut off at max_tokens)" in format_markdown(summary)
+    assert "not judged: cut off at max_tokens" in format_html(summary)
 
 
 def test_groups_csv_has_overall_tag_and_source_rows():

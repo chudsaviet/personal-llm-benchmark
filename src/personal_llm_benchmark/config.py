@@ -23,12 +23,21 @@ class ConfigError(Exception):
     """The configuration is invalid. The message names the file and the key."""
 
 
+# The API an endpoint speaks: OpenAI-compatible Chat Completions, or Anthropic's
+# Messages API.
+ENDPOINT_KINDS = ("openai", "anthropic")
+# Values of `effort` in an anthropic endpoint's params (output_config.effort).
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
 @dataclass(frozen=True)
 class Endpoint:
     name: str
-    base_url: str
+    # None only for kind "anthropic": the SDK's default (or ANTHROPIC_BASE_URL).
+    base_url: str | None
     api_key_env: str | None = None
     concurrency: int = 1
+    kind: str = "openai"
 
 
 @dataclass(frozen=True)
@@ -40,24 +49,21 @@ class Model:
     params: Mapping[str, Any] = field(default_factory=dict)
 
 
-DEFAULT_JUDGE_TEMPERATURE = 0.0
 # Verdicts per answer; an item's score is their mean.
 DEFAULT_JUDGE_SAMPLES = 3
 
 
 @dataclass(frozen=True)
 class Judge:
+    """Judge calls send the judge model's own `params` (in `models`)."""
+
     model: str
     samples: int = DEFAULT_JUDGE_SAMPLES
-    params: Mapping[str, Any] = field(
-        default_factory=lambda: {"temperature": DEFAULT_JUDGE_TEMPERATURE}
-    )
 
 
 @dataclass(frozen=True)
 class Scoring:
     failure_threshold: float = 0.3
-    truncated_divisor: float = 2.0  # an answer cut off at max_tokens scores score / this
 
 
 @dataclass(frozen=True)
@@ -146,18 +152,28 @@ def _parse_endpoints(path: Path, value: Any) -> dict[str, Endpoint]:
             path,
             where,
             body,
-            required=("base_url",),
-            optional=("api_key_env", "concurrency"),
+            required=(),
+            optional=("kind", "base_url", "api_key_env", "concurrency"),
         )
-        base_url = _string(path, where, body, "base_url")
-        if not base_url.startswith(("http://", "https://")):
-            _fail(path, where, "base_url must start with http:// or https://")
+        kind = _optional_string(path, where, body, "kind") or "openai"
+        if kind not in ENDPOINT_KINDS:
+            _fail(path, where, f"kind must be one of {', '.join(ENDPOINT_KINDS)}")
+        if kind == "openai" or "base_url" in body:
+            base_url = _string(path, where, body, "base_url")
+            if not base_url.startswith(("http://", "https://")):
+                _fail(path, where, "base_url must start with http:// or https://")
+            if kind == "anthropic" and base_url.rstrip("/").endswith("/v1"):
+                # The SDK adds /v1/messages itself.
+                _fail(path, where, "base_url of an anthropic endpoint must not end in /v1")
+        else:
+            base_url = None
         api_key_env = _optional_string(path, where, body, "api_key_env")
         endpoints[name] = Endpoint(
             name=name,
             base_url=base_url,
             api_key_env=api_key_env,
             concurrency=_integer(path, where, body, "concurrency", default=1, minimum=1),
+            kind=kind,
         )
     return endpoints
 
@@ -183,7 +199,7 @@ def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> 
             endpoint=endpoint,
             model=_string(path, where, body, "model"),
             system_prompt=_optional_string(path, where, body, "system_prompt"),
-            params=_params(path, where, body.get("params")),
+            params=_params(path, where, body.get("params"), endpoints[endpoint].kind),
         )
     return models
 
@@ -191,18 +207,15 @@ def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> 
 def _parse_judge(path: Path, value: Any, models: Mapping[str, Model]) -> Judge:
     where = "judge"
     body = _mapping(path, where, value)
-    _check_fields(path, where, body, required=("model",), optional=("samples", "params"))
+    if "params" in body:
+        _fail(path, where, "params moved to the judge model's entry in models (its params)")
+    _check_fields(path, where, body, required=("model",), optional=("samples",))
     model = _string(path, where, body, "model")
     if model not in models:
         _fail(path, where, f"model {model!r} is not defined in models")
-
-    # Temperature 0.0 unless set, so a verdict depends on the answer, not on chance.
-    params = {"temperature": DEFAULT_JUDGE_TEMPERATURE, **_params(path, where, body.get("params"))}
-
     return Judge(
         model=model,
         samples=_integer(path, where, body, "samples", default=DEFAULT_JUDGE_SAMPLES, minimum=1),
-        params=params,
     )
 
 
@@ -211,16 +224,11 @@ def _parse_scoring(path: Path, value: Any) -> Scoring:
     if value is None:
         return Scoring()
     body = _mapping(path, where, value)
-    _check_fields(
-        path, where, body, required=(), optional=("failure_threshold", "truncated_divisor")
-    )
+    _check_fields(path, where, body, required=(), optional=("failure_threshold",))
     threshold = body.get("failure_threshold", 0.3)
     if not _is_number(threshold) or not 0 < threshold < 1:
         _fail(path, where, "failure_threshold must be a number strictly between 0 and 1")
-    divisor = body.get("truncated_divisor", 2.0)
-    if not _is_number(divisor) or divisor <= 0:
-        _fail(path, where, "truncated_divisor must be a number greater than 0")
-    return Scoring(failure_threshold=float(threshold), truncated_divisor=float(divisor))
+    return Scoring(failure_threshold=float(threshold))
 
 
 def _parse_retry(path: Path, value: Any) -> Retry:
@@ -264,12 +272,12 @@ def _parse_parallelism(path: Path, value: Any) -> Parallelism:
     )
 
 
-def _params(path: Path, where: str, value: Any) -> dict[str, Any]:
+def _params(path: Path, where: str, value: Any, kind: str = "openai") -> dict[str, Any]:
     """Validate a `params` mapping. Unknown parameter names pass through to the API.
 
     Names the client's SDK does not take as keywords are sent in the request body
     (via ``extra_body``), so server-specific settings such as llama.cpp's ``top_k``
-    work.
+    work. ``effort`` is only for endpoints of kind ``anthropic``.
     """
     if value is None:
         return {}
@@ -289,6 +297,15 @@ def _params(path: Path, where: str, value: Any) -> dict[str, Any]:
         or body["max_tokens"] < 1
     ):
         _fail(path, f"{where}.params", "max_tokens must be an integer >= 1")
+    if "effort" in body:
+        if kind != "anthropic":
+            _fail(
+                path,
+                f"{where}.params",
+                "effort is for anthropic endpoints; use reasoning_effort for OpenAI-style ones",
+            )
+        if body["effort"] not in EFFORT_LEVELS:
+            _fail(path, f"{where}.params", f"effort must be one of {', '.join(EFFORT_LEVELS)}")
     return dict(body)
 
 

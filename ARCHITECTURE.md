@@ -97,6 +97,10 @@ endpoints:
     base_url: https://api.provider-a.example/v1
     api_key_env: PROVIDER_A_API_KEY
     concurrency: 8
+  anthropic:
+    kind: anthropic            # Anthropic's Messages API; default kind: openai
+    api_key_env: ANTHROPIC_API_KEY   # optional: the SDK also finds the key itself
+    concurrency: 8             # base_url optional: the SDK's default
 
 models:
   qwen-local:
@@ -107,16 +111,18 @@ models:
   big-hosted:
     endpoint: provider-a
     model: provider-a-large
-    params: {max_tokens: 4096}
+    params: {temperature: 0.0, max_tokens: 4096}
+  claude-judge:
+    endpoint: anthropic
+    model: claude-haiku-5-5
+    params: {effort: low}
 
 judge:
-  model: big-hosted            # any entry from `models`
+  model: big-hosted            # any entry from `models`; calls send that model's params
   samples: 3                   # default 3: verdicts per answer, averaged into its score
-  params: {temperature: 0.0}   # the default; raise it (> 0) for samples > 1 to differ
 
 scoring:
   failure_threshold: 0.3
-  truncated_divisor: 2.0       # score of an answer cut off at max_tokens is divided by this
 
 parallelism:
   model: 1                     # in-flight calls to the model under test
@@ -140,11 +146,32 @@ retry:
   `--tag coding`, `--limit 20`.
 - The effective configuration of a run, without secrets, is saved in the run
   directory, so every result can be traced back to its settings.
+- An endpoint's `kind` is `openai` (the default: OpenAI-compatible Chat
+  Completions, such as llama.cpp) or `anthropic` (Anthropic's Messages API).
+  An `anthropic` endpoint's `base_url` is optional and must not end in `/v1`.
+  For its models, `params` work like this:
+  - `effort`: `low`, `medium`, `high`, `xhigh` or `max`, sent as
+    `output_config.effort`. Only `anthropic` endpoints accept it; for
+    OpenAI-style servers use `reasoning_effort`.
+  - `temperature`, `top_p`, `top_k` are accepted but not sent: API version
+    2026-10-21, the one the SDK sends, rejects them on every model.
+  - `max_tokens` defaults to 16000, as the Messages API requires one.
+- The judge has no `params` of its own: judge calls send the `params` of the
+  model `judge.model` names, with no defaults added.
 
 ## Model client
 
 `client.py` wraps the `openai` Python SDK's `AsyncOpenAI`, pointed at each
-endpoint's `base_url`. It is the only module that does network I/O.
+endpoint's `base_url`. For `anthropic` endpoints, `anthropic_client.py` wraps
+the `anthropic` SDK's `AsyncAnthropic` instead. It turns the same messages and
+params into a Messages request: system messages become `system`, `effort` and
+the judge's JSON schema go in `output_config`, and `max_tokens` defaults to
+16000. A stop at `max_tokens` is reported as `length`, like Chat Completions.
+Messages requests are streamed and collected into the final message, so
+`retry.timeout_s` bounds each wait for data, not the whole reply. An
+`overloaded_error`, `api_error` or `rate_limit_error` event inside the stream,
+or a connection that breaks while reading it, is retried like a 5xx.
+These two modules are the only ones that do network I/O.
 
 - **One semaphore per endpoint**, sized by `concurrency`. A local llama.cpp
   server usually gets 1; hosted APIs get more. The answer and judge stages
@@ -185,12 +212,13 @@ record has `"status": "error"` and an error message instead of the answer.
 
 A reply that stops because `max_tokens` ran out (`finish_reason` is `"length"`,
 often with an empty answer after long reasoning) is saved as an ok record with
-`"truncated": true`, as it was cut. It is judged like any other answer; its
-item score is then divided by `scoring.truncated_divisor` (default 2.0).
+`"truncated": true`, as it was cut. An answer that does not fit in the token
+limit is a non-answer: it is never sent to the judge, and its item score is
+always 0.01. Any verdicts it already has are ignored.
 
 ### judge
 
-For each successful answer to the current question text, the judge is called
+For each successful, untruncated answer to the current question text, the judge is called
 `samples` times. (Answers to an older question text are skipped and counted, as
 `report` would not use their verdicts.) Each call sends two messages:
 
@@ -238,7 +266,7 @@ if both hashes match what they would be now. Verdicts written before
 Verdicts go under `judgments/<judge-label>/`, where the label is the judge
 model's config name. Judging one run with two judges keeps both sets of
 verdicts side by side. `judge.json` records the judge's API model and params
-(temperature included, 0.0 unless set) when the run is first judged; judging
+(the judge model's `params`) when the run is first judged; judging
 it later with another API model or other params is refused (exit 1), so one
 set of verdicts never mixes two settings. Restore the settings, or delete that
 `judgments/<judge-label>/` directory to judge the run again.
@@ -252,7 +280,8 @@ set of verdicts never mixes two settings. Restore the settings, or delete that
   where `samples` is `--samples` if given, else the count the run was last
   judged with (`judge.json`), else the config's. An item counts as judged
   only when all of them have a current `ok` verdict; any other item is not
-  judged.
+  judged. The exception is a truncated answer, which counts as judged with a
+  score of 0.01 and no sample scores.
 - **Score:** the mean of item scores (DESCRIPTION.md).
 - **Score standard deviation:** the population standard deviation of the item
   scores, in the terminal, `report.md`, `report.html` and `summary.json`.
@@ -391,6 +420,7 @@ Running a stage again on the same run directory continues where it stopped:
 
 - `pyyaml`: question and config files.
 - `openai`: the async OpenAI-compatible client.
+- `anthropic`: the async Messages API client, for `anthropic` endpoints.
 - `python-dotenv`: loading `.env`.
 
 Everything else uses the standard library: `argparse`, `asyncio`, `json`,
@@ -401,8 +431,8 @@ Everything else uses the standard library: `argparse`, `asyncio`, `json`,
 - **uv** manages the environment and the lockfile (`uv.lock`, committed).
 - **ruff** for linting and formatting.
 - **pytest** for tests, with `pytest-asyncio`.
-- Network calls are tested without a real server: the `openai` client gets an
-  `httpx.MockTransport` that plays the part of an OpenAI-compatible endpoint,
+- Network calls are tested without a real server: the `openai` and `anthropic`
+  clients get an `httpx.MockTransport` that plays the part of the endpoint,
   including slow responses, 429s, invalid judge JSON and out-of-range scores.
 - `scoring.py`, `questions.py` and `config.py` get plain unit tests.
 - An end-to-end test runs `personal-llm-benchmark run` against the mock endpoint on a temporary

@@ -25,6 +25,9 @@ from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
 SUMMARY_SCHEMA_VERSION = 1
 
+# An answer cut off at max_tokens is a non-answer: never judged, always this score.
+TRUNCATED_SCORE = 0.01
+
 
 def item_score(sample_scores: Sequence[float]) -> float:
     """Mean of one item's sample scores."""
@@ -89,13 +92,13 @@ class ItemResult:
     context: str | None
     reference: str
     candidate: str
-    reasoning: tuple[str, ...]  # per judge sample, in sample order
-    sample_scores: tuple[float, ...]  # in sample order
+    reasoning: tuple[str, ...]  # per judge sample, in sample order; empty if truncated
+    sample_scores: tuple[float, ...]  # in sample order; empty if truncated
     score: float
     spread: float
     tokens: int
     latency_s: float | None
-    truncated: bool = False  # the answer was cut off at max_tokens; its score is divided
+    truncated: bool = False  # the answer was cut off at max_tokens; not judged, TRUNCATED_SCORE
 
 
 @dataclass(frozen=True)
@@ -223,12 +226,11 @@ def build_summary(
     samples: int,
     judge_prompt: str | None = None,
     judge_system: str | None = None,
-    truncated_divisor: float = 2.0,
 ) -> Summary:
     """Build the summary from already-read records. No run files are touched.
 
-    An answer cut off at max_tokens (``truncated`` in its record) is judged like any
-    other, and its item score is divided by ``truncated_divisor``.
+    An answer cut off at max_tokens (``truncated`` in its record) is a non-answer: it
+    scores ``TRUNCATED_SCORE``, needs no verdicts, and any it has are ignored.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
     ``(id, sample)`` to its latest verdict record. Only ``ok`` records count, an answer
@@ -236,7 +238,7 @@ def build_summary(
     when it judged the current judge input (``judge.verdict_is_current``), made of
     ``judge_system`` and ``judge_prompt`` (default: the shipped prompts).
 
-    An item is judged only when samples ``0 .. samples-1`` all have a current ``ok``
+    Any other item is judged only when samples ``0 .. samples-1`` all have a current ``ok``
     verdict; its score is their mean, and samples beyond them are ignored. An item
     with fewer is unjudged, which marks the run incomplete.
     """
@@ -259,7 +261,6 @@ def build_summary(
             samples=samples,
             judge_prompt=prompt,
             judge_system=system,
-            truncated_divisor=truncated_divisor,
         )
         if item is None:
             unjudged.append(question.id)
@@ -329,7 +330,6 @@ def _judged_item(
     samples: int,
     judge_prompt: str,
     judge_system: str,
-    truncated_divisor: float = 2.0,
 ) -> ItemResult | None:
     if answer is None or answer.get("status") != "ok":
         return None
@@ -339,18 +339,19 @@ def _judged_item(
     candidate = answer.get("answer")
     if not isinstance(candidate, str):
         return None
-    candidate_sha = sha256_text(candidate)
-    input_sha = judge_input_sha256(question, candidate, judge_prompt, judge_system)
+    truncated = bool(answer.get("truncated"))
 
     judged: list[tuple[float, str]] = []
-    for sample in range(samples):
-        verdict = verdicts.get(sample)
-        if not verdict_is_current(verdict, candidate_sha, input_sha):
-            return None  # not fully judged
-        judged.append((float(verdict["score"]), str(verdict.get("reasoning", ""))))
+    if not truncated:
+        candidate_sha = sha256_text(candidate)
+        input_sha = judge_input_sha256(question, candidate, judge_prompt, judge_system)
+        for sample in range(samples):
+            verdict = verdicts.get(sample)
+            if not verdict_is_current(verdict, candidate_sha, input_sha):
+                return None  # not fully judged
+            judged.append((float(verdict["score"]), str(verdict.get("reasoning", ""))))
 
     sample_scores = tuple(score for score, _ in judged)
-    truncated = bool(answer.get("truncated"))
     usage = answer.get("usage")
     latency = answer.get("latency_s")
     return ItemResult(
@@ -364,8 +365,8 @@ def _judged_item(
         candidate=candidate,
         reasoning=tuple(reasoning for _, reasoning in judged),
         sample_scores=sample_scores,
-        score=item_score(sample_scores) / (truncated_divisor if truncated else 1.0),
-        spread=spread(sample_scores),
+        score=TRUNCATED_SCORE if truncated else item_score(sample_scores),
+        spread=0.0 if truncated else spread(sample_scores),
         tokens=_tokens(usage if isinstance(usage, Mapping) else None),
         latency_s=float(latency) if isinstance(latency, int | float) else None,
         truncated=truncated,
@@ -403,7 +404,6 @@ def summarize(
     judge_label: str,
     threshold: float,
     samples: int,
-    truncated_divisor: float = 2.0,
 ) -> Summary:
     """Read a run's answers and the verdicts of ``judge_label``, and summarize them.
 
@@ -419,5 +419,4 @@ def summarize(
         answers=answers,
         verdicts=verdicts,
         samples=samples,
-        truncated_divisor=truncated_divisor,
     )

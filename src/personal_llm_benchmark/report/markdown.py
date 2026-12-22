@@ -53,12 +53,16 @@ def _group_table(title: str, groups: dict[str, GroupStats]) -> list[str]:
 
 
 def _item_section(item: ItemResult, threshold: float) -> list[str]:
+    if item.truncated:
+        basis = "not judged: cut off at max_tokens"
+    else:
+        samples = ", ".join(_num(s) for s in item.sample_scores)
+        basis = f"samples: {samples}; spread {_num(item.spread)}"
     lines = [
         f"### {_inline(item.name)}",
         "",
         f"- id: `{item.id}`",
-        f"- score: {_num(item.score)} (samples: "
-        f"{', '.join(_num(s) for s in item.sample_scores)}; spread {_num(item.spread)})",
+        f"- score: {_num(item.score)} ({basis})",
         f"- source: {_inline(item.source)}",
     ]
     if item.tags:

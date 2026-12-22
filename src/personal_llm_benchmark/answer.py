@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from personal_llm_benchmark.client import ChatClient, ChatResult, ClientError
+from personal_llm_benchmark.client import BaseChatClient, ChatResult, ClientError
 from personal_llm_benchmark.config import Model
 from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
@@ -87,7 +87,7 @@ async def run_answers(
     questions: list[Question],
     model_name: str,
     model: Model,
-    client: ChatClient,
+    client: BaseChatClient,
     reanswer_changed: bool = False,
     limit: int | None = None,
     eta: Eta | None = None,
@@ -186,8 +186,8 @@ async def run_answers(
             progress(question, f"failed: {exc}", ok=False)
             return
         # finish_reason "length" means max_tokens ran out, often inside the model's
-        # reasoning, so the reply may be cut short or empty. It is still saved as ok and
-        # judged as it is; scoring divides its score by the truncation coefficient.
+        # reasoning, so the reply may be cut short or empty. It is still saved as ok,
+        # so it is not asked again, but it is never judged: scoring gives it a fixed score.
         truncated = result.finish_reason == "length"
         record: dict[str, Any] = {
             "id": question.id,

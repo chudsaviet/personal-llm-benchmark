@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,8 +23,10 @@ from personal_llm_benchmark.questions import Question
 from personal_llm_benchmark.store import RunDir, append_jsonl, read_jsonl_latest, sha256_text
 
 GOOD = '{"reasoning": "Matches the reference in substance.", "score": 0.8}'
-JUDGE_MODEL = Model(name="judge-a", endpoint="fake", model="fake-judge-model")
-JUDGE = Judge(model="judge-a", samples=2, params={"temperature": 1.0})
+JUDGE_MODEL = Model(
+    name="judge-a", endpoint="fake", model="fake-judge-model", params={"temperature": 1.0}
+)
+JUDGE = Judge(model="judge-a", samples=2)
 FAST = RetryPolicy(attempts=3, initial_delay_s=0, max_delay_s=0)
 Q1 = "11111111-1111-4111-8111-111111111111"
 Q2 = "22222222-2222-4222-8222-222222222222"
@@ -92,14 +95,22 @@ def verdicts(run: RunDir) -> dict:
 
 
 async def judge_run(
-    run, client, *, questions=None, samples=None, judge=JUDGE, retry=FAST, parallelism=4
+    run,
+    client,
+    *,
+    questions=None,
+    samples=None,
+    judge=JUDGE,
+    judge_model=JUDGE_MODEL,
+    retry=FAST,
+    parallelism=4,
 ):
     return await run_judgments(
         run=run,
         label="judge-a",
         questions=questions or [make_question(Q1), make_question(Q2)],
         judge=judge,
-        judge_model=JUDGE_MODEL,
+        judge_model=judge_model,
         client=client,
         samples=samples,
         retry=retry,
@@ -387,7 +398,7 @@ async def test_judging_with_other_params_than_judge_json_records_is_refused(tmp_
             client,
             questions=[make_question(Q1)],
             samples=2,
-            judge=Judge(model="judge-a", samples=2, params={"temperature": 0.3}),
+            judge_model=replace(JUDGE_MODEL, params={"temperature": 0.3}),
         )
     await client.aclose()
 
@@ -499,6 +510,21 @@ async def test_verdicts_without_judge_input_hash_are_kept(tmp_path):
 
     assert (stats.ok, stats.skipped) == (0, 1)
     assert endpoint.requests == []
+
+
+async def test_truncated_answers_are_not_judged(tmp_path):
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
+    client = make_client(endpoint)
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."})
+    record = read_jsonl_latest(run.answers_path, "id")[Q1]
+    append_jsonl(run.answers_path, {**record, "truncated": True})
+
+    stats = await judge_run(run, client, samples=1)
+    await client.aclose()
+
+    assert (stats.ok, stats.skipped, stats.errors) == (1, 0, 0)
+    assert len(endpoint.requests) == 1
+    assert set(verdicts(run)) == {(Q2, 0)}
 
 
 async def test_answers_to_an_older_question_text_are_not_judged(tmp_path):

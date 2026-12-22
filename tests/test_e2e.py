@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from helpers import FakeEndpoint, llama_models, project_handler, write_project
+from helpers import JUDGE_API_MODEL, FakeEndpoint, llama_models, project_handler, write_project
 
 from personal_llm_benchmark import cli
 from personal_llm_benchmark.cli import main
@@ -55,6 +55,7 @@ def test_run_creates_all_outputs_and_numbers_match(tmp_path, fake, capsys):
     )
     # The snapshot names the key variable only; it never holds a key value.
     assert manifest["config"]["endpoints"]["fake"] == {
+        "kind": "openai",
         "base_url": manifest["config"]["endpoints"]["fake"]["base_url"],
         "api_key_env": None,
         "concurrency": 2,
@@ -257,7 +258,8 @@ def test_judge_refuses_a_run_judged_at_another_temperature(tmp_path, fake, capsy
     calls = len(fake.requests)
     config.write_text(
         config.read_text(encoding="utf-8").replace(
-            "  samples: 3\n", "  samples: 3\n  params: {temperature: 1.0}\n"
+            f"    model: {JUDGE_API_MODEL}\n",
+            f"    model: {JUDGE_API_MODEL}\n    params: {{temperature: 1.0}}\n",
         ),
         encoding="utf-8",
     )
@@ -267,5 +269,5 @@ def test_judge_refuses_a_run_judged_at_another_temperature(tmp_path, fake, capsy
 
     err = capsys.readouterr().err
     assert "judge-m: the run was judged with other settings" in err
-    assert "{'temperature': 0.0} are now {'temperature': 1.0}" in err
+    assert "{} are now {'temperature': 1.0}" in err
     assert len(fake.requests) == calls

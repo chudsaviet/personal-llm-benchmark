@@ -75,12 +75,33 @@ Completions API, so the benchmark talks to it directly.
      big-hosted:
        endpoint: judge-provider
        model: provider-a-large
-       params: {max_tokens: 4096}
+       params: {temperature: 0.0} # judge calls send the judge model's params
    judge:
      model: big-hosted
      samples: 3                   # the default: three verdicts per answer, averaged
-     params: {temperature: 0.0}   # the default; raise it so several samples differ
    ```
+
+   For a Claude judge, use Anthropic's Messages API (`kind: anthropic`), which
+   takes an effort level:
+
+   ```yaml
+   endpoints:
+     anthropic:
+       kind: anthropic                  # base_url not needed
+       api_key_env: ANTHROPIC_API_KEY
+       concurrency: 8
+   models:
+     claude-judge:
+       endpoint: anthropic
+       model: claude-haiku-5-5
+       params: {effort: low}            # low, medium, high, xhigh, max
+   judge:
+     model: claude-judge
+   ```
+
+   The Messages API takes no temperature, so a `temperature` set for an
+   `anthropic` model is ignored; several samples are averaged instead
+   (ARCHITECTURE.md, Configuration).
 
 3. Run the benchmark:
 

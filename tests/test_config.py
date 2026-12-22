@@ -7,7 +7,6 @@ from personal_llm_benchmark.config import (
     Config,
     ConfigError,
     Endpoint,
-    Judge,
     api_key_for,
     apply_overrides,
     load_config,
@@ -41,7 +40,6 @@ models:
 judge:
   model: big-hosted
   samples: 3
-  params: {temperature: 1.0}
 
 scoring:
   failure_threshold: 0.3
@@ -94,7 +92,6 @@ def test_loads_valid_config(tmp_path):
     assert config.models["big-hosted"].params == {"max_tokens": 4096}
     assert config.judge.model == "big-hosted"
     assert config.judge.samples == 3
-    assert dict(config.judge.params) == {"temperature": 1.0}
     assert config.scoring.failure_threshold == 0.3
     assert config.retry.attempts == 5
     assert config.retry.initial_delay_s == 2
@@ -107,7 +104,6 @@ def test_minimal_config_uses_defaults(tmp_path):
     config = load_config(write(tmp_path, MINIMAL))
 
     assert config.judge.samples == 3
-    assert dict(config.judge.params) == {"temperature": 0.0}
     assert config.endpoints["local"].concurrency == 1
     assert config.endpoints["local"].api_key_env is None
     assert config.models["qwen-local"].params == {}
@@ -146,7 +142,7 @@ def test_wrong_schema_version(tmp_path, version):
 
 
 def test_missing_required_top_level_key(tmp_path):
-    text = edit("judge:\n  model: big-hosted\n  samples: 3\n  params: {temperature: 1.0}\n", "")
+    text = edit("judge:\n  model: big-hosted\n  samples: 3\n", "")
     with pytest.raises(ConfigError, match="missing required key.*judge"):
         load_config(write(tmp_path, text))
 
@@ -274,42 +270,10 @@ def test_judge_samples_must_be_at_least_one(tmp_path, value):
         load_config(write(tmp_path, text))
 
 
-@pytest.mark.parametrize("value", ["-0.5", "hot", "true"])
-def test_judge_temperature_must_be_a_number_at_least_zero(tmp_path, value):
-    text = edit("params: {temperature: 1.0}", f"params: {{temperature: {value}}}")
-    with pytest.raises(ConfigError, match=r"judge.params: temperature must be a number >= 0"):
+def test_judge_params_are_refused_with_a_pointer_to_the_model(tmp_path):
+    text = edit("  samples: 3\n", "  samples: 3\n  params: {temperature: 1.0}\n")
+    with pytest.raises(ConfigError, match="judge: params moved to the judge model's entry"):
         load_config(write(tmp_path, text))
-
-
-@pytest.mark.parametrize("value", ["0", "0.0"])
-def test_judge_temperature_may_be_zero(tmp_path, value):
-    text = edit("params: {temperature: 1.0}", f"params: {{temperature: {value}}}")
-
-    assert load_config(write(tmp_path, text)).judge.params["temperature"] == 0
-
-
-def test_judge_params_without_temperature_get_zero(tmp_path):
-    text = edit("params: {temperature: 1.0}", "params: {max_tokens: 100}")
-
-    params = dict(load_config(write(tmp_path, text)).judge.params)
-
-    assert params == {"temperature": 0.0, "max_tokens": 100}
-
-
-def test_judge_default_matches_the_dataclass_default():
-    assert Judge(model="m").params == {"temperature": 0.0}
-    assert Judge(model="m").samples == 3
-
-
-def test_truncated_divisor_defaults_to_two_and_must_be_positive(tmp_path):
-    config = load_config(write(tmp_path, VALID))
-    assert config.scoring.truncated_divisor == 2.0
-    text = edit("failure_threshold: 0.3", "failure_threshold: 0.3\n  truncated_divisor: 4")
-    assert load_config(write(tmp_path, text)).scoring.truncated_divisor == 4.0
-    for bad in ("0", "-1", "true", "'2'"):
-        text = edit("failure_threshold: 0.3", f"failure_threshold: 0.3\n  truncated_divisor: {bad}")
-        with pytest.raises(ConfigError, match="truncated_divisor must be a number greater than 0"):
-            load_config(write(tmp_path, text))
 
 
 @pytest.mark.parametrize("value", ["0", "1", "1.2", "-0.1", "'0.3'"])
@@ -399,7 +363,6 @@ def test_overrides_return_new_config_and_leave_original_alone(config):
     assert updated.run.limit == 20
     assert updated.judge.model == "qwen-local"
     assert updated.judge.samples == 1
-    assert dict(updated.judge.params) == {"temperature": 1.0}
     assert all(endpoint.concurrency == 4 for endpoint in updated.endpoints.values())
 
     assert config.run.model is None
@@ -495,3 +458,59 @@ def test_config_that_is_not_utf8_is_a_config_error(tmp_path):
     path.write_bytes(b"schema_version: 1\n# \xff\xfe\n")
     with pytest.raises(ConfigError, match="config.yaml"):
         load_config(path)
+
+
+ANTHROPIC = VALID.replace(
+    """  provider-a:
+    base_url: https://api.provider-a.example/v1
+""",
+    """  provider-a:
+    kind: anthropic
+""",
+)
+
+
+def test_endpoint_kind_defaults_to_openai(tmp_path):
+    config = load_config(write(tmp_path, VALID))
+    assert config.endpoints["local"].kind == "openai"
+
+
+def test_anthropic_endpoint_needs_no_base_url(tmp_path):
+    config = load_config(write(tmp_path, ANTHROPIC))
+    endpoint = config.endpoints["provider-a"]
+    assert endpoint.kind == "anthropic"
+    assert endpoint.base_url is None
+
+
+def test_anthropic_base_url_must_not_end_in_v1(tmp_path):
+    text = ANTHROPIC.replace(
+        "    kind: anthropic\n", "    kind: anthropic\n    base_url: https://api.anthropic.com/v1\n"
+    )
+    with pytest.raises(ConfigError, match="must not end in /v1"):
+        load_config(write(tmp_path, text))
+
+
+def test_unknown_endpoint_kind_is_refused(tmp_path):
+    text = ANTHROPIC.replace("kind: anthropic", "kind: gemini")
+    with pytest.raises(ConfigError, match="kind must be one of openai, anthropic"):
+        load_config(write(tmp_path, text))
+
+
+def test_anthropic_params_may_set_effort_and_temperature(tmp_path):
+    text = ANTHROPIC.replace(
+        "params: {max_tokens: 4096}", "params: {effort: low, temperature: 0.5}"
+    )
+    params = dict(load_config(write(tmp_path, text)).models["big-hosted"].params)
+    assert params == {"effort": "low", "temperature": 0.5}
+
+
+def test_effort_must_be_a_known_level(tmp_path):
+    text = ANTHROPIC.replace("params: {max_tokens: 4096}", "params: {effort: extreme}")
+    with pytest.raises(ConfigError, match="effort must be one of low, medium, high, xhigh, max"):
+        load_config(write(tmp_path, text))
+
+
+def test_effort_is_refused_on_openai_endpoints(tmp_path):
+    text = VALID.replace("params: {max_tokens: 4096}", "params: {effort: low}")
+    with pytest.raises(ConfigError, match="use reasoning_effort"):
+        load_config(write(tmp_path, text))

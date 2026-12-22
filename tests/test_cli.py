@@ -212,3 +212,17 @@ def test_report_uses_the_sample_count_the_run_was_judged_with(tmp_path, fake, ca
     # An explicit --samples still wins.
     assert main(["report", *run_args, "--samples", "3"]) == 0
     assert "0 of 4 items judged" in capsys.readouterr().out
+
+
+def test_make_client_picks_the_client_for_the_endpoint_kind():
+    from personal_llm_benchmark.anthropic_client import AnthropicClient
+    from personal_llm_benchmark.client import ChatClient
+    from personal_llm_benchmark.config import Endpoint, Retry
+
+    retry = Retry()
+    openai_like = cli.make_client(Endpoint(name="a", base_url="http://x.test/v1"), retry)
+    anthropic_like = cli.make_client(
+        Endpoint(name="b", base_url=None, api_key_env=None, kind="anthropic"), retry
+    )
+    assert type(openai_like) is ChatClient
+    assert type(anthropic_like) is AnthropicClient

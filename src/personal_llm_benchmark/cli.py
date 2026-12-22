@@ -27,7 +27,9 @@ from personal_llm_benchmark.answer import (
     ask_order,
     run_answers,
 )
+from personal_llm_benchmark.anthropic_client import AnthropicClient
 from personal_llm_benchmark.client import (
+    BaseChatClient,
     ChatClient,
     ClientError,
     NoServedModelError,
@@ -276,6 +278,7 @@ def config_snapshot(config: Config) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "endpoints": {
             name: {
+                "kind": endpoint.kind,
                 "base_url": endpoint.base_url,
                 "api_key_env": endpoint.api_key_env,
                 "concurrency": endpoint.concurrency,
@@ -294,7 +297,6 @@ def config_snapshot(config: Config) -> dict[str, Any]:
         "judge": {
             "model": config.judge.model,
             "samples": config.judge.samples,
-            "params": dict(config.judge.params),
         },
         "scoring": asdict(config.scoring),
         "retry": asdict(config.retry),
@@ -399,19 +401,23 @@ def _open_run(path: Path) -> RunDir:
 # --- stages --------------------------------------------------------------------
 
 
-def make_client(endpoint: Endpoint, retry: Retry) -> ChatClient:
+def make_client(endpoint: Endpoint, retry: Retry) -> BaseChatClient:
     """The client for one endpoint. Tests replace this to reach a fake endpoint."""
-    return ChatClient(
-        base_url=endpoint.base_url,
-        api_key=api_key_for(endpoint),
-        concurrency=endpoint.concurrency,
-        retry=RetryPolicy(
-            attempts=retry.attempts,
-            initial_delay_s=retry.initial_delay_s,
-            max_delay_s=retry.max_delay_s,
-        ),
-        timeout_s=retry.timeout_s,
-    )
+    client_class = AnthropicClient if endpoint.kind == "anthropic" else ChatClient
+    try:
+        return client_class(
+            base_url=endpoint.base_url,
+            api_key=api_key_for(endpoint),
+            concurrency=endpoint.concurrency,
+            retry=RetryPolicy(
+                attempts=retry.attempts,
+                initial_delay_s=retry.initial_delay_s,
+                max_delay_s=retry.max_delay_s,
+            ),
+            timeout_s=retry.timeout_s,
+        )
+    except ClientError as e:
+        raise ConfigError(f"endpoints.{endpoint.name}: {e}") from None
 
 
 class ClientPool:
@@ -419,9 +425,9 @@ class ClientPool:
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        self._clients: dict[str, ChatClient] = {}
+        self._clients: dict[str, BaseChatClient] = {}
 
-    def for_model(self, model: Model) -> ChatClient:
+    def for_model(self, model: Model) -> BaseChatClient:
         if model.endpoint not in self._clients:
             endpoint = self._config.endpoints[model.endpoint]
             self._clients[model.endpoint] = make_client(endpoint, self._config.retry)
@@ -555,7 +561,6 @@ def _report(run: RunDir, setup: Setup, samples_override: int | None = None) -> S
         judge_label=config.judge.model,
         threshold=config.scoring.failure_threshold,
         samples=_expected_samples(run, config, samples_override),
-        truncated_divisor=config.scoring.truncated_divisor,
     )
     write_reports(run, summary)
     print(format_summary(summary), end="")
@@ -801,7 +806,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 samples=samples,
                 judge_prompt=judge_prompt,
                 judge_system=judge_system,
-                truncated_divisor=config.scoring.truncated_divisor,
             )
             print(
                 _question_line(

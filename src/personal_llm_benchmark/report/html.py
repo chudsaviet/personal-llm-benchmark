@@ -161,7 +161,10 @@ def _item_rows(item: ItemResult, threshold: float) -> str:
         f'<td class="num" data-v="{item.tokens}">{item.tokens}</td>',
         f'<td class="num" data-v="{_v(item.latency_s)}">{_num(item.latency_s, 1)}</td>',
     ]
-    samples = ", ".join(_num(s) for s in item.sample_scores)
+    if item.truncated:
+        samples = "not judged: cut off at max_tokens"
+    else:
+        samples = ", ".join(_num(s) for s in item.sample_scores)
     details = [
         f'<div class="detail-block"><div class="label">id</div><pre>{escape(item.id)}</pre></div>',
         f'<div class="detail-block"><div class="label">samples</div>'

@@ -14,7 +14,7 @@ from string import Template
 from typing import Any
 
 from personal_llm_benchmark.answer import indent, question_sha256
-from personal_llm_benchmark.client import ChatClient, ClientError, RetryPolicy
+from personal_llm_benchmark.client import BaseChatClient, ClientError, RetryPolicy
 from personal_llm_benchmark.config import Judge, Model
 from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
@@ -189,7 +189,7 @@ def parse_verdict(text: str) -> tuple[float, str]:
 
 
 async def judge_one(
-    client: ChatClient,
+    client: BaseChatClient,
     model: Model,
     prompt_text: str,
     *,
@@ -287,7 +287,7 @@ async def _judge_item(
     input_sha256: str,
     judge: Judge,
     judge_model: Model,
-    client: ChatClient,
+    client: BaseChatClient,
     retry: RetryPolicy,
     mode: _Mode,
 ) -> str:
@@ -315,7 +315,7 @@ async def _judge_item(
             judge_model,
             prompt,
             system_text=system,
-            params=judge.params,
+            params=judge_model.params,
             use_json_schema=use_json_schema,
             use_system_message=use_system_message,
             attempts=retry.attempts,
@@ -395,7 +395,7 @@ async def run_judgments(
     questions: Sequence[Question],
     judge: Judge,
     judge_model: Model,
-    client: ChatClient,
+    client: BaseChatClient,
     samples: int | None = None,
     retry: RetryPolicy | None = None,
     eta: Eta | None = None,
@@ -410,7 +410,8 @@ async def run_judgments(
     so ``report`` knows how many verdicts each item needs. A judge whose API model or
     params differ from those ``judge.json`` records raises ``ChangedJudgeError``. Only
     answers whose last record is ``ok`` are judged, and only when they answered the current question
-    text; the others are counted in ``changed``. With ``eta``, each progress line
+    text; the others are counted in ``changed``. An answer cut off at
+    max_tokens (``truncated``) is not judged. With ``eta``, each progress line
     ends with the estimated time left. At most ``parallelism`` samples are judged at
     once (the endpoint's ``concurrency`` caps them too).
     """
@@ -422,7 +423,7 @@ async def run_judgments(
         raise ValueError("samples must be an integer >= 1")
 
     verdict_path = run.judgments_path(label)
-    _check_judge_settings(verdict_path.parent / "judge.json", judge_model, judge.params)
+    _check_judge_settings(verdict_path.parent / "judge.json", judge_model, judge_model.params)
     update_json(
         verdict_path.parent / "judge.json",
         {
@@ -433,7 +434,7 @@ async def run_judgments(
                 "model": judge_model.model,
             },
             "samples": total,
-            "params": dict(judge.params),
+            "params": dict(judge_model.params),
             "prompt_sha256": judge_prompt_sha256(),
             "created_at": now_iso(),
         },
@@ -456,6 +457,11 @@ async def run_judgments(
         if recorded_hash is not None and recorded_hash != question_sha256(question):
             # Answered an older question text: scoring would discard the verdicts.
             stats.changed += 1
+            continue
+        if answer.get("truncated"):
+            # Cut off at max_tokens: a non-answer, which scoring gives a fixed score.
+            shown = "" if position is None else f"[{position[0]}/{position[1]}] "
+            log.info("judge %s%s: not judged, cut off at max_tokens", shown, question.id)
             continue
         candidate = answer.get("answer", "")
         candidate_sha256 = sha256_text(candidate)
