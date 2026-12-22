@@ -132,7 +132,7 @@ retry:
   attempts: 5
   initial_delay_s: 2
   max_delay_s: 60
-  timeout_s: 600
+  timeout_s: 4800
 ```
 
 - The file is parsed with `yaml.safe_load` and validated strictly, as the
@@ -182,6 +182,9 @@ These two modules are the only ones that do network I/O.
   its endpoint's `concurrency`.
 - **Retries** with exponential backoff and jitter on timeouts, connection
   errors, HTTP 429 and 5xx. Other 4xx errors fail at once.
+- **Timeouts:** `retry.timeout_s` bounds reads, writes and the wait for a
+  pooled connection. Opening a connection gets at most 10 seconds, so a
+  server that is down or unreachable fails fast even with a long timeout.
 - **Reasoning output:** when a server returns thinking text separately (such
   as llama.cpp's `reasoning_content`) or inline in `<think>` tags, the client
   splits it from the final answer. Both are stored; only the final answer is

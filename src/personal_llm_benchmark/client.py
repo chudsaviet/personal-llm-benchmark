@@ -14,16 +14,14 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import httpx2
 import openai
 from openai import AsyncOpenAI
 from openai.resources.chat.completions import AsyncCompletions
 
 from personal_llm_benchmark.served import ServedModel, pick_served_model
-
-if TYPE_CHECKING:
-    import httpx2
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 # Keyword arguments the SDK's create() takes. Any other param, such as a llama.cpp
@@ -36,6 +34,14 @@ _SDK_CREATE_KWARGS = frozenset(
 ) - {"extra_body"}
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 SERVED_MODEL_TIMEOUT_S = 15
+# Opening a connection gets this long, whatever ``timeout_s`` is: a long
+# ``timeout_s`` is for a slow model, not for a server that is down or unreachable.
+CONNECT_TIMEOUT_S = 10.0
+
+
+def request_timeout(timeout_s: float) -> httpx2.Timeout:
+    """``timeout_s`` for reads, writes and the pool; at most ``CONNECT_TIMEOUT_S`` to connect."""
+    return httpx2.Timeout(timeout_s, connect=min(timeout_s, CONNECT_TIMEOUT_S))
 
 
 @dataclass(frozen=True)
@@ -199,7 +205,7 @@ class ChatClient(BaseChatClient):
             base_url=base_url,
             api_key=api_key or "not-needed",
             max_retries=0,  # retries are ours, so they are counted and backed off here
-            timeout=timeout_s,
+            timeout=request_timeout(timeout_s),
             http_client=http_client,
         )
 

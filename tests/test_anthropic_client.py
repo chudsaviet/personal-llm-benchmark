@@ -344,3 +344,26 @@ async def test_connection_breaking_inside_the_stream_is_retried():
 
     assert result.answer == "Fine."
     assert len(sleeps) == 1
+
+
+async def test_long_timeout_does_not_stretch_the_connect_timeout():
+    seen: list[dict] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx2.Response(404, json=error("not_found_error"))
+
+    client = AnthropicClient(
+        base_url="https://anthropic.test",
+        api_key="test-key",
+        concurrency=1,
+        retry=FAST,
+        timeout_s=4800,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(reply)),
+    )
+
+    with pytest.raises(ClientError):
+        await client.chat(model="m", messages=MESSAGES, params={})
+    await client.aclose()
+
+    assert seen == [{"connect": 10.0, "read": 4800, "write": 4800, "pool": 4800}]

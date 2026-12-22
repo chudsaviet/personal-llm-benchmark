@@ -16,7 +16,8 @@ the request body as they are.
 
 Requests are streamed and collected into the final message, so a long reply
 (much thinking, a large ``max_tokens``) does not hit the timeout: ``timeout_s``
-then bounds each wait for data, not the whole reply.
+then bounds each wait for data, not the whole reply. Connecting gets at most
+``CONNECT_TIMEOUT_S``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from personal_llm_benchmark.client import (
     ClientError,
     RetryPolicy,
     Transient,
+    request_timeout,
 )
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -148,7 +150,7 @@ class AnthropicClient(BaseChatClient):
         super().__init__(concurrency, retry, sleep=sleep)
         options: dict[str, Any] = {
             "max_retries": 0,  # retries are ours, so they are counted and backed off here
-            "timeout": timeout_s,
+            "timeout": request_timeout(timeout_s),
         }
         # Without them the SDK finds the key (ANTHROPIC_API_KEY, `ant auth login`)
         # and the base URL (ANTHROPIC_BASE_URL) itself.

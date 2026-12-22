@@ -79,7 +79,7 @@ class Retry:
     attempts: int = 5
     initial_delay_s: float = 2
     max_delay_s: float = 60
-    timeout_s: float = 600
+    timeout_s: float = 4800
 
 
 @dataclass(frozen=True)

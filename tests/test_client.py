@@ -295,3 +295,25 @@ async def test_served_model_rejects_a_reply_that_is_not_json():
     with pytest.raises(ClientError, match="not JSON"):
         await client.served_model("m")
     await client.aclose()
+
+
+async def test_long_timeout_does_not_stretch_the_connect_timeout():
+    seen: list[dict] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx2.Response(200, json=chat_completion("Fine."))
+
+    client = ChatClient(
+        base_url=BASE_URL,
+        api_key=None,
+        concurrency=1,
+        retry=FAST,
+        timeout_s=4800,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(reply)),
+    )
+
+    await client.chat(model="m", messages=MESSAGES, params=PARAMS)
+    await client.aclose()
+
+    assert seen == [{"connect": 10.0, "read": 4800, "write": 4800, "pool": 4800}]
