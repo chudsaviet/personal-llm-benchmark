@@ -13,7 +13,9 @@ one tells you how it does on yours.
 ## Status
 
 Early stage. The pipeline runs end to end and is covered by tests against a
-fake endpoint. It has not yet been run on real questions with a real model.
+fake endpoint. It has been run on real questions: 256-question subsets
+answered by a 27B reasoning model on llama.cpp, judged by Claude. What those
+runs taught is in [Lessons from real runs](#lessons-from-real-runs).
 The design is in [DESCRIPTION.md](DESCRIPTION.md) and
 [ARCHITECTURE.md](ARCHITECTURE.md); the build plan is in [PLAN.md](PLAN.md).
 
@@ -48,10 +50,11 @@ variable, and a `.env` file in the working directory is loaded if present.
 llama.cpp is the main target. Its server speaks the OpenAI-compatible Chat
 Completions API, so the benchmark talks to it directly.
 
-1. Start a model under test:
+1. Start a model under test, with a context window that holds the longest
+   question plus `max_tokens`:
 
    ```sh
-   llama-server -m /path/to/model.gguf --port 8080
+   llama-server -m /path/to/model.gguf --port 8080 --ctx-size 40960
    ```
 
 2. Point `personal/config.yaml` at it, with a hosted judge:
@@ -71,7 +74,7 @@ Completions API, so the benchmark talks to it directly.
      qwen-local:
        endpoint: local
        model: qwen3-32b-q4
-       params: {temperature: 0.7, max_tokens: 4096}
+       params: {temperature: 0.7, max_tokens: 32768} # reasoning models think long
      big-hosted:
        endpoint: judge-provider
        model: provider-a-large
@@ -94,14 +97,15 @@ Completions API, so the benchmark talks to it directly.
      claude-judge:
        endpoint: anthropic
        model: claude-haiku-5-5
-       params: {effort: low}            # low, medium, high, xhigh, max
+       params: {effort: high}           # low, medium, high, xhigh, max
    judge:
      model: claude-judge
    ```
 
    The Messages API takes no temperature, so a `temperature` set for an
    `anthropic` model is ignored; several samples are averaged instead
-   (ARCHITECTURE.md, Configuration).
+   (ARCHITECTURE.md, Configuration). The judge needs no `max_tokens`: it
+   defaults to 16000 for `anthropic` models.
 
 3. Run the benchmark:
 
@@ -135,6 +139,34 @@ alone (`answer`, `judge`, `report`), on a new run or on an existing one with
 `--run DIR`; see `--help`. A stage on an existing run covers only that run's
 items. After you edit a question, `answer --run DIR --reanswer-changed`
 answers it again in that run.
+
+## Lessons from real runs
+
+**Give the model under test enough tokens.** An answer cut off at
+`max_tokens` is a non-answer. It is not sent to the judge and scores 0.01,
+so it also counts as a failure. Reasoning models often spend the whole
+budget thinking and return nothing. With `max_tokens: 16384`, a 27B
+reasoning model ran out on 14 to 17% of 256 questions. Among the answers
+that did fit, a tenth used more than 13,000 tokens. Start at 32768 or
+more, and check the `truncated` column of `items.csv` after a run: if more
+than a few answers are cut off, raise `max_tokens`, raise llama-server's
+`--ctx-size` to match, and answer the run again. The score then measures
+the model, not the budget.
+
+**Expect slow answers.** On a local GPU, a long reasoning answer can take
+many minutes (3 to 4 minutes on average in these runs, more with a low
+power limit). `retry.timeout_s` defaults to 4800 s per wait for data, so
+slow replies are not cut off; connecting is still limited to 10 s, so a
+server that is down fails fast.
+
+**Judge with Claude through the Messages API.** Use `kind: anthropic` and set
+`effort` rather than `temperature`, which the API rejects. Claude Haiku 5.5
+at `effort: high` with 3 samples judges consistently: the mean spread
+between an answer's 3 samples was about 0.05 on the 0 to 1 scale. It is far
+cheaper than a larger judge. Judge every run you compare with the same judge
+model and params. Scores from different judges are not comparable, and the
+benchmark refuses to add verdicts to a run when the judge's model or params
+differ from what that run's `judge.json` records.
 
 ## How it works
 
