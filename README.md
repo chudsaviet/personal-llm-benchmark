@@ -102,8 +102,10 @@ Completions API, so the benchmark talks to it directly.
      model: claude-judge
    ```
 
-   The Messages API takes no temperature, so a `temperature` set for an
-   `anthropic` model is ignored; several samples are averaged instead
+   Anthropic ignores temperature: the Messages API rejects `temperature`,
+   `top_p` and `top_k`, so the benchmark accepts them for an `anthropic`
+   model but never sends them. Setting `temperature: 0.0` does not make a
+   Claude judge deterministic; several samples are averaged instead
    (ARCHITECTURE.md, Configuration). The judge needs no `max_tokens`: it
    defaults to 16000 for `anthropic` models.
 
@@ -160,8 +162,10 @@ slow replies are not cut off; connecting is still limited to 10 s, so a
 server that is down fails fast.
 
 **Judge with Claude through the Messages API.** Use `kind: anthropic` and set
-`effort` rather than `temperature`, which the API rejects. Claude Haiku 5.5
-at `effort: high` with 3 samples judges consistently: the mean spread
+`effort`. Anthropic ignores temperature: a `temperature`, `top_p` or `top_k`
+in the judge's params is silently dropped, so it neither steadies the judge
+nor changes its verdicts. Averaging samples is what steadies it. Claude
+Haiku 5.5 at `effort: high` with 3 samples judges consistently: the mean spread
 between an answer's 3 samples was about 0.05 on the 0 to 1 scale. It is far
 cheaper than a larger judge. Judge every run you compare with the same judge
 model and params. Scores from different judges are not comparable, and the
