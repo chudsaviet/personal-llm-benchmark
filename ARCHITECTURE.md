@@ -105,7 +105,7 @@ endpoints:
 models:
   qwen-local:
     endpoint: local
-    model: qwen3-32b-q4        # name sent in the request
+    model: qwen3-32b-q4        # name sent in the request; optional for openai endpoints
     system_prompt: null        # plain chat by default
     params: {temperature: 0.7, max_tokens: 4096}
   big-hosted:
@@ -156,6 +156,12 @@ retry:
   - `temperature`, `top_p`, `top_k` are accepted but not sent: API version
     2026-10-21, the one the SDK sends, rejects them on every model.
   - `max_tokens` defaults to 16000, as the Messages API requires one.
+- A model's `model` (the name sent in the request) may be left out when its
+  endpoint is of kind `openai`; the request then names `default`. A
+  llama-server with one model loaded serves it whatever name a request gives,
+  and the run directory still gets the served model's real name (Run
+  directories). In router mode, with several models loaded, give the model's
+  id or alias. `anthropic` endpoints always need `model`.
 - The judge has no `params` of its own: judge calls send the `params` of the
   model `judge.model` names, with no defaults added.
 

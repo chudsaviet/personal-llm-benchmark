@@ -26,6 +26,9 @@ class ConfigError(Exception):
 # The API an endpoint speaks: OpenAI-compatible Chat Completions, or Anthropic's
 # Messages API.
 ENDPOINT_KINDS = ("openai", "anthropic")
+# The model name sent when an openai endpoint's model leaves `model` out. A
+# llama-server with one model loaded serves it whatever name a request gives.
+DEFAULT_OPENAI_MODEL = "default"
 # Values of `effort` in an anthropic endpoint's params (output_config.effort).
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
@@ -188,18 +191,26 @@ def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> 
             path,
             where,
             body,
-            required=("endpoint", "model"),
-            optional=("system_prompt", "params"),
+            required=("endpoint",),
+            optional=("model", "system_prompt", "params"),
         )
         endpoint = _string(path, where, body, "endpoint")
         if endpoint not in endpoints:
             _fail(path, where, f"endpoint {endpoint!r} is not defined in endpoints")
+        kind = endpoints[endpoint].kind
+        if "model" in body:
+            model = _string(path, where, body, "model")
+        elif kind == "openai":
+            # Enough for a llama-server with one model loaded (router mode needs a name).
+            model = DEFAULT_OPENAI_MODEL
+        else:
+            _fail(path, where, f"model is required for {kind} endpoints")
         models[name] = Model(
             name=name,
             endpoint=endpoint,
-            model=_string(path, where, body, "model"),
+            model=model,
             system_prompt=_optional_string(path, where, body, "system_prompt"),
-            params=_params(path, where, body.get("params"), endpoints[endpoint].kind),
+            params=_params(path, where, body.get("params"), kind),
         )
     return models
 

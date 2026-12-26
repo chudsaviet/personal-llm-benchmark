@@ -73,7 +73,6 @@ Completions API, so the benchmark talks to it directly.
    models:
      qwen-local:
        endpoint: local
-       model: qwen3-32b-q4
        params: {temperature: 0.7, max_tokens: 32768} # reasoning models think long
      big-hosted:
        endpoint: judge-provider
@@ -83,6 +82,10 @@ Completions API, so the benchmark talks to it directly.
      model: big-hosted
      samples: 3                   # the default: three verdicts per answer, averaged
    ```
+
+   `qwen-local` names no `model`: a llama-server with one model loaded
+   serves it whatever name a request gives. When it runs several models
+   (router mode), add `model:` with the id or alias of the one to test.
 
    For a Claude judge, use Anthropic's Messages API (`kind: anthropic`), which
    takes an effort level:

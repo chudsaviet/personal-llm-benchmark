@@ -4,6 +4,7 @@ import os
 import pytest
 
 from personal_llm_benchmark.config import (
+    DEFAULT_OPENAI_MODEL,
     Config,
     ConfigError,
     Endpoint,
@@ -513,4 +514,22 @@ def test_effort_must_be_a_known_level(tmp_path):
 def test_effort_is_refused_on_openai_endpoints(tmp_path):
     text = VALID.replace("params: {max_tokens: 4096}", "params: {effort: low}")
     with pytest.raises(ConfigError, match="use reasoning_effort"):
+        load_config(write(tmp_path, text))
+
+
+def test_model_name_is_optional_for_openai_endpoints(tmp_path):
+    text = MINIMAL.replace("    model: qwen3\n", "")
+    config = load_config(write(tmp_path, text))
+    assert config.models["qwen-local"].model == DEFAULT_OPENAI_MODEL
+
+
+def test_model_name_is_required_for_anthropic_endpoints(tmp_path):
+    text = ANTHROPIC.replace("    model: provider-a-large\n", "")
+    with pytest.raises(ConfigError, match="models.big-hosted: model is required for anthropic"):
+        load_config(write(tmp_path, text))
+
+
+def test_empty_model_name_is_still_refused(tmp_path):
+    text = MINIMAL.replace("model: qwen3", "model: ''")
+    with pytest.raises(ConfigError, match="model must be a non-empty string"):
         load_config(write(tmp_path, text))
