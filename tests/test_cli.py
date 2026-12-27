@@ -70,6 +70,20 @@ def test_run_without_model_exits_2_and_creates_nothing(tmp_path, capsys):
     assert not (tmp_path / "runs").exists()
 
 
+def test_config_snapshot_records_stop_loops(tmp_path):
+    config, _questions = write_project(tmp_path)
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace("model: model-under\n", "model: model-under\n    stop_loops: false\n"),
+        encoding="utf-8",
+    )
+
+    models = cli.config_snapshot(cli.load_config(config))["models"]
+
+    assert models["under"]["stop_loops"] is False
+    assert models["other"]["stop_loops"] is True
+
+
 def test_unknown_tag_exits_2(tmp_path, capsys):
     config, questions = write_project(tmp_path)
 

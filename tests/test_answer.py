@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -14,8 +15,9 @@ from personal_llm_benchmark.answer import (
 )
 from personal_llm_benchmark.client import ChatClient, RetryPolicy
 from personal_llm_benchmark.config import Model
+from personal_llm_benchmark.loops import CHECK_EVERY_CHARS, MIN_LOOP_CHARS
 from personal_llm_benchmark.questions import Question
-from personal_llm_benchmark.store import RunDir, read_jsonl_latest
+from personal_llm_benchmark.store import RunDir, append_jsonl, read_jsonl_latest
 
 FAST = RetryPolicy(attempts=1, initial_delay_s=0, max_delay_s=0)
 PARAMS = {"temperature": 0.0, "max_tokens": 64}
@@ -164,6 +166,27 @@ async def test_truncated_reply_is_saved_as_ok_and_marked(run):
     assert record["reasoning"] == "Still thinking."
 
 
+@pytest.mark.parametrize("stop_loops", [True, False])
+async def test_looping_reply_is_stopped_and_marked(run, stop_loops):
+    longest_kept = MIN_LOOP_CHARS + 2 * CHECK_EVERY_CHARS
+    text = "Wait, let me check. " * (longest_kept // 10)  # twice as long
+    looping = chat_completion("", reasoning_content=text)
+    endpoint = FakeEndpoint(script=[(200, looping)])
+    client = make_client(endpoint)
+    model = replace(MODEL, stop_loops=stop_loops)
+    await run_answers(
+        run=run, questions=[make_question("a")], model_name="u", model=model, client=client
+    )
+    await client.aclose()
+
+    assert endpoint.requests[0].get("stream", False) is stop_loops
+    record = answers(run)["a"]
+    assert record["status"] == "ok"
+    assert record.get("looped", False) is stop_loops
+    assert record.get("truncated", False) is stop_loops
+    assert (len(record["reasoning"]) < longest_kept) is stop_loops
+
+
 async def test_complete_reply_is_not_marked_truncated(run):
     questions = [make_question("a")]
     client = make_client(FakeEndpoint(script=[(200, chat_completion("Done."))]))
@@ -218,6 +241,54 @@ async def test_reanswer_changed_answers_changed_items(run):
     record = answers(run)["a"]
     assert record["answer"] == "New."
     assert record["question_sha256"] == question_sha256(edited[0])
+
+
+def save_answer(run: RunDir, question: Question, **extra) -> None:
+    record = {"id": question.id, "question_sha256": question_sha256(question), "status": "ok"}
+    append_jsonl(run.answers_path, {**record, "answer": "Old.", **extra})
+
+
+async def test_reanswer_truncated_asks_again_only_for_truncated_answers(run):
+    questions = [make_question(q) for q in ("whole", "cut", "looped")]
+    save_answer(run, questions[0])
+    save_answer(run, questions[1], truncated=True)
+    save_answer(run, questions[2], truncated=True, looped=True)
+    endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion("New.")))
+    client = make_client(endpoint)
+    common = {"run": run, "questions": questions, "model_name": "u", "model": MODEL}
+
+    stats = await run_answers(**common, client=client)
+    assert (stats.ok, stats.skipped) == (0, 3)  # without the flag they count as done
+
+    stats = await run_answers(**common, client=client, reanswer_truncated=True, limit=1)
+    assert (stats.ok, stats.skipped) == (1, 1)
+    stats = await run_answers(**common, client=client, reanswer_truncated=True)
+    assert (stats.ok, stats.skipped) == (1, 2)  # the one answered above is whole now
+    await client.aclose()
+
+    assert len(endpoint.requests) == 2
+    assert {q: r["answer"] for q, r in answers(run).items()} == {
+        "whole": "Old.",
+        "cut": "New.",
+        "looped": "New.",
+    }
+    assert not any(r.get("truncated") or r.get("looped") for r in answers(run).values())
+
+
+async def test_truncated_answer_to_a_changed_question_needs_reanswer_changed(run):
+    save_answer(run, make_question("a"), truncated=True)
+    edited = [make_question("a", question="Made-up edited question?")]
+    endpoint = FakeEndpoint(script=[(200, chat_completion("New."))])
+    client = make_client(endpoint)
+    common = {"run": run, "questions": edited, "model_name": "u", "model": MODEL}
+
+    with pytest.raises(ChangedQuestionError):
+        await run_answers(**common, client=client, reanswer_truncated=True)
+    assert endpoint.requests == []
+
+    stats = await run_answers(**common, client=client, reanswer_changed=True)
+    await client.aclose()
+    assert stats.ok == 1
 
 
 async def test_limit_counts_only_model_calls(run):

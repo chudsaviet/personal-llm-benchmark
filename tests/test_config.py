@@ -533,3 +533,13 @@ def test_empty_model_name_is_still_refused(tmp_path):
     text = MINIMAL.replace("model: qwen3", "model: ''")
     with pytest.raises(ConfigError, match="model must be a non-empty string"):
         load_config(write(tmp_path, text))
+
+
+def test_stop_loops_is_on_by_default_and_can_be_switched_off(tmp_path):
+    old = "params: {temperature: 0.7, max_tokens: 4096}"
+    config = load_config(write(tmp_path, edit(old, f"{old}\n    stop_loops: false")))
+    assert config.models["qwen-local"].stop_loops is False
+    assert config.models["big-hosted"].stop_loops is True
+
+    with pytest.raises(ConfigError, match="stop_loops must be true or false"):
+        load_config(write(tmp_path, edit(old, f"{old}\n    stop_loops: 1")))

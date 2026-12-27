@@ -527,6 +527,21 @@ async def test_truncated_answers_are_not_judged(tmp_path):
     assert set(verdicts(run)) == {(Q2, 0)}
 
 
+async def test_log_says_why_an_answer_is_not_judged(tmp_path, caplog):
+    client = make_client(FakeEndpoint(script=[]))
+    run = make_run(tmp_path, {Q1: "Candidate one.", Q2: "Candidate two."})
+    records = read_jsonl_latest(run.answers_path, "id")
+    append_jsonl(run.answers_path, {**records[Q1], "truncated": True})
+    append_jsonl(run.answers_path, {**records[Q2], "truncated": True, "looped": True})
+
+    with caplog.at_level("INFO", logger="personal_llm_benchmark"):
+        await judge_run(run, client)
+    await client.aclose()
+
+    assert f"judge {Q1}: not judged, cut off at max_tokens" in caplog.text
+    assert f"judge {Q2}: not judged, stopped in a loop" in caplog.text
+
+
 async def test_answers_to_an_older_question_text_are_not_judged(tmp_path):
     endpoint = FakeEndpoint(handler=lambda body, i: (200, chat_completion(GOOD)))
     client = make_client(endpoint)

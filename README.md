@@ -143,7 +143,9 @@ Each stage can also run
 alone (`answer`, `judge`, `report`), on a new run or on an existing one with
 `--run DIR`; see `--help`. A stage on an existing run covers only that run's
 items. After you edit a question, `answer --run DIR --reanswer-changed`
-answers it again in that run.
+answers it again in that run. `answer --run DIR --reanswer-truncated` asks again
+for the answers that were cut off at `max_tokens` or stopped in a loop. Run
+`judge` and `report` on that run afterwards.
 
 ## Lessons from real runs
 
@@ -153,10 +155,31 @@ so it also counts as a failure. Reasoning models often spend the whole
 budget thinking and return nothing. With `max_tokens: 16384`, a 27B
 reasoning model ran out on 14 to 17% of 256 questions. Among the answers
 that did fit, a tenth used more than 13,000 tokens. Start at 32768 or
-more, and check the `truncated` column of `items.csv` after a run: if more
-than a few answers are cut off, raise `max_tokens`, raise llama-server's
-`--ctx-size` to match, and answer the run again. The score then measures
-the model, not the budget.
+more. After a run, count the rows of `items.csv` with `truncated` true and
+`looped` false: those answers ran out of tokens. If there are more than a few,
+raise `max_tokens`, raise llama-server's `--ctx-size` to match, and answer them
+again with `answer --run DIR --reanswer-truncated`, then `judge` and `report`.
+The score then measures the model, not the budget. `run.json` keeps the
+settings the run was started with.
+
+**Loops are stopped early.** Heavily quantized models can get stuck repeating
+the same text until `max_tokens`. The benchmark watches each answer as it
+is streamed and stops it once it has repeated one block at least 10 times over
+at least 56000 characters. That is roughly 14000 tokens of prose, and more for
+loops of short tokens, so with a small `max_tokens` many loops simply run to the
+limit. The bar is deliberately high: stopping a good answer is much worse than
+missing a loop. Only exact repetition is caught. A stopped answer scores 0.01,
+like one that ran out of tokens, and is marked in the `looped` column of
+`items.csv` (and in `truncated`): raising `max_tokens` does not help those.
+
+- Only models on `openai` endpoints are checked. Set `stop_loops: false` on a
+  model to switch this off, or if its server cannot stream.
+- `looped` is true only when the benchmark stopped the reply. Runs made before
+  this existed, or with `stop_loops: false`, show false even for loops, and so
+  does a loop that reached `max_tokens` before it was stopped.
+  `report --run DIR` rewrites an old run's `items.csv` with the new column.
+- Stopping loops lowers mean latency and token totals, so do not compare those
+  with runs made before it.
 
 **Expect slow answers.** On a local GPU, a long reasoning answer can take
 many minutes (3 to 4 minutes on average in these runs, more with a low

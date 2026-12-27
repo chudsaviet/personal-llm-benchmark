@@ -168,8 +168,9 @@ class AnthropicClient(BaseChatClient):
             raise ClientError(f"Anthropic credentials: {exc}") from None
 
     async def _attempt(
-        self, *, model: str, messages: list[dict], params: dict[str, Any]
+        self, *, model: str, messages: list[dict], params: dict[str, Any], stop_loops: bool
     ) -> ChatResult:
+        # ``stop_loops`` is ignored: hosted Claude models are not what it is for.
         kwargs = request_kwargs(model, messages, params)
         start = time.perf_counter()
         try:

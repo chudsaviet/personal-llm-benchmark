@@ -45,6 +45,30 @@ def chat_completion(
     return body
 
 
+def sse(completion: dict[str, Any], piece_chars: int = 5) -> str:
+    """``completion`` as the server-sent events of a streamed reply, as llama-server
+    sends them: small deltas, then the finish reason, then the usage on its own."""
+    choice = completion["choices"][0]
+    base = {key: completion[key] for key in ("id", "created", "model")}
+    base["object"] = "chat.completion.chunk"
+
+    def chunk(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
+        return {
+            **base,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+
+    chunks = [chunk({"role": "assistant", "content": None})]
+    for name in ("reasoning_content", "content"):
+        text = choice["message"].get(name) or ""
+        for start in range(0, len(text), piece_chars):
+            chunks.append(chunk({name: text[start : start + piece_chars]}))
+    chunks.append(chunk({}, choice["finish_reason"]))
+    if "usage" in completion:
+        chunks.append({**base, "choices": [], "usage": completion["usage"]})
+    return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+
+
 def error_body(message: str = "scripted error") -> dict[str, Any]:
     """An error body in the OpenAI style."""
     return {"error": {"message": message, "type": "fake_error"}}
@@ -117,6 +141,10 @@ class FakeEndpoint:
             if isinstance(step, BaseException):
                 raise step
             status, payload = step
+            if status == 200 and body.get("stream") and payload.get("choices"):
+                return httpx2.Response(
+                    200, text=sse(payload), headers={"content-type": "text/event-stream"}
+                )
             return httpx2.Response(status, json=payload)
         finally:
             self.in_flight -= 1

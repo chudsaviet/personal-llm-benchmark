@@ -411,7 +411,7 @@ async def run_judgments(
     params differ from those ``judge.json`` records raises ``ChangedJudgeError``. Only
     answers whose last record is ``ok`` are judged, and only when they answered the current question
     text; the others are counted in ``changed``. An answer cut off at
-    max_tokens (``truncated``) is not judged. With ``eta``, each progress line
+    max_tokens or stopped in a loop (``truncated``) is not judged. With ``eta``, each progress line
     ends with the estimated time left. At most ``parallelism`` samples are judged at
     once (the endpoint's ``concurrency`` caps them too).
     """
@@ -459,9 +459,11 @@ async def run_judgments(
             stats.changed += 1
             continue
         if answer.get("truncated"):
-            # Cut off at max_tokens: a non-answer, which scoring gives a fixed score.
+            # Cut off at max_tokens or stopped in a loop: a non-answer, which scoring
+            # gives a fixed score.
             shown = "" if position is None else f"[{position[0]}/{position[1]}] "
-            log.info("judge %s%s: not judged, cut off at max_tokens", shown, question.id)
+            why = "stopped in a loop" if answer.get("looped") else "cut off at max_tokens"
+            log.info("judge %s%s: not judged, %s", shown, question.id, why)
             continue
         candidate = answer.get("answer", "")
         candidate_sha256 = sha256_text(candidate)

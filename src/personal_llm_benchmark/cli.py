@@ -162,6 +162,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="answer again the questions whose text changed since they were answered",
     )
+    answer.add_argument(
+        "--reanswer-truncated",
+        action="store_true",
+        help="ask again for the answers cut off at max_tokens or stopped in a loop",
+    )
 
     judge = subparsers.add_parser("judge", parents=[common], help="judge the answers of a run")
     judge.add_argument("--run", type=Path, metavar="DIR", required=True, help="run directory")
@@ -291,6 +296,7 @@ def config_snapshot(config: Config) -> dict[str, Any]:
                 "model": model.model,
                 "system_prompt": model.system_prompt,
                 "params": dict(model.params),
+                "stop_loops": model.stop_loops,
             }
             for name, model in config.models.items()
         },
@@ -461,6 +467,7 @@ async def _answer(
     run: RunDir,
     model_name: str,
     reanswer_changed: bool,
+    reanswer_truncated: bool,
     pool: ClientPool,
     eta: Eta | None = None,
     position: tuple[int, int] | None = None,
@@ -473,6 +480,7 @@ async def _answer(
         model=model,
         client=pool.for_model(model),
         reanswer_changed=reanswer_changed,
+        reanswer_truncated=reanswer_truncated,
         eta=eta,
         parallelism=config.parallelism.model,
         position=position,
@@ -651,6 +659,7 @@ def _cmd_answer(args: argparse.Namespace) -> int:
             run=run,
             model_name=model_name,
             reanswer_changed=args.reanswer_changed,
+            reanswer_truncated=args.reanswer_truncated,
             pool=pool,
             eta=eta,
         )
@@ -774,6 +783,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 run=run,
                 model_name=model_name,
                 reanswer_changed=False,  # a new run has nothing to answer again
+                reanswer_truncated=False,
                 pool=pool,
                 eta=eta,
                 position=(index, len(ordered)),

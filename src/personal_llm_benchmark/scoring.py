@@ -25,7 +25,8 @@ from personal_llm_benchmark.store import RunDir, read_jsonl_latest, sha256_text
 
 SUMMARY_SCHEMA_VERSION = 1
 
-# An answer cut off at max_tokens is a non-answer: never judged, always this score.
+# An answer cut off at max_tokens, or stopped because it was looping, is a non-answer:
+# never judged, always this score.
 TRUNCATED_SCORE = 0.01
 
 
@@ -98,7 +99,17 @@ class ItemResult:
     spread: float
     tokens: int
     latency_s: float | None
-    truncated: bool = False  # the answer was cut off at max_tokens; not judged, TRUNCATED_SCORE
+    # The answer was cut off, at max_tokens or (``looped``) because it was repeating
+    # itself without end; not judged, TRUNCATED_SCORE.
+    truncated: bool = False
+    looped: bool = False
+
+    @property
+    def not_judged_reason(self) -> str | None:
+        """Why a truncated answer has no sample scores, or None for a judged one."""
+        if not self.truncated:
+            return None
+        return "not judged: " + ("stopped in a loop" if self.looped else "cut off at max_tokens")
 
 
 @dataclass(frozen=True)
@@ -229,7 +240,7 @@ def build_summary(
 ) -> Summary:
     """Build the summary from already-read records. No run files are touched.
 
-    An answer cut off at max_tokens (``truncated`` in its record) is a non-answer: it
+    An answer cut off at max_tokens or in a loop (``truncated`` in its record) is a non-answer: it
     scores ``TRUNCATED_SCORE``, needs no verdicts, and any it has are ignored.
 
     ``answers`` maps item id to its latest answer record; ``verdicts`` maps
@@ -370,6 +381,7 @@ def _judged_item(
         tokens=_tokens(usage if isinstance(usage, Mapping) else None),
         latency_s=float(latency) if isinstance(latency, int | float) else None,
         truncated=truncated,
+        looped=truncated and bool(answer.get("looped")),
     )
 
 

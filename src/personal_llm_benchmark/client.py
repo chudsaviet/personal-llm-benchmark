@@ -13,6 +13,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,7 @@ import openai
 from openai import AsyncOpenAI
 from openai.resources.chat.completions import AsyncCompletions
 
+from personal_llm_benchmark.loops import LoopDetector
 from personal_llm_benchmark.served import ServedModel, pick_served_model
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -33,6 +35,8 @@ _SDK_CREATE_KWARGS = frozenset(
     if parameter.kind is inspect.Parameter.KEYWORD_ONLY
 ) - {"extra_body"}
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+# ``ChatResult.finish_reason`` of a reply stopped because it was looping.
+FINISH_LOOP = "loop"
 SERVED_MODEL_TIMEOUT_S = 15
 # Opening a connection gets this long, whatever ``timeout_s`` is: a long
 # ``timeout_s`` is for a slow model, not for a server that is down or unreachable.
@@ -77,7 +81,8 @@ class ChatResult:
     usage: dict[str, int]
     latency_s: float
     served_model: str | None
-    # "stop" for a finished reply, "length" when max_tokens ran out first.
+    # "stop" for a finished reply, "length" when max_tokens ran out first, FINISH_LOOP
+    # when the client stopped a looping reply.
     finish_reason: str | None = None
 
 
@@ -99,33 +104,64 @@ def _request_kwargs(params: dict[str, Any]) -> dict[str, Any]:
 
 def _to_result(response: Any, latency_s: float) -> ChatResult:
     message = response.choices[0].message
-    content = message.content or ""
-    reasoning_field = getattr(message, "reasoning_content", None)
-    if reasoning_field is not None:
-        answer, reasoning = content.strip(), reasoning_field
-    else:
-        blocks = _THINK_RE.findall(content)
-        answer = _THINK_RE.sub("", content).strip()
-        reasoning = "\n\n".join(block.strip() for block in blocks) if blocks else None
-
-    usage: dict[str, int] = {}
-    if response.usage is not None:
-        for name in _USAGE_FIELDS:
-            value = getattr(response.usage, name, None)
-            if value is not None:
-                usage[name] = value
-    return ChatResult(
-        answer=answer,
-        reasoning=reasoning,
-        usage=usage,
+    return _build_result(
+        content=message.content or "",
+        reasoning_field=getattr(message, "reasoning_content", None),
+        usage=_usage_dict(response.usage),
         latency_s=latency_s,
         served_model=response.model,
         finish_reason=response.choices[0].finish_reason,
     )
 
 
+def _usage_dict(reported: Any) -> dict[str, int]:
+    usage: dict[str, int] = {}
+    if reported is not None:
+        for name in _USAGE_FIELDS:
+            value = getattr(reported, name, None)
+            if value is not None:
+                usage[name] = value
+    return usage
+
+
+def _build_result(
+    *,
+    content: str,
+    reasoning_field: str | None,
+    usage: dict[str, int],
+    latency_s: float,
+    served_model: str | None,
+    finish_reason: str | None,
+) -> ChatResult:
+    if reasoning_field is not None:
+        answer, reasoning = content.strip(), reasoning_field
+    else:
+        blocks = _THINK_RE.findall(content)
+        answer = _THINK_RE.sub("", content).strip()
+        reasoning = "\n\n".join(block.strip() for block in blocks) if blocks else None
+    return ChatResult(
+        answer=answer,
+        reasoning=reasoning,
+        usage=usage,
+        latency_s=latency_s,
+        served_model=served_model,
+        finish_reason=finish_reason,
+    )
+
+
 class Transient(Exception):
     """One try failed in a way worth retrying (timeout, connection, 429, 5xx)."""
+
+
+def _stream_error(model: str, exc: openai.APIError) -> Exception:
+    """What to raise for an error event inside a stream that began with status 200.
+    The server's own message is left out, as it may quote the prompt."""
+    code = exc.body.get("code") if isinstance(exc.body, dict) else None
+    if type(code) is not int:
+        return Transient("error event in the stream")
+    if code == 429 or code >= 500:
+        return Transient(f"error {code} in the stream")
+    return ClientError(f"model {model}: error {code} in the stream, not retried", status_code=code)
 
 
 class BaseChatClient:
@@ -154,7 +190,7 @@ class BaseChatClient:
         return capped * random.uniform(0.5, 1.0)
 
     async def _attempt(
-        self, *, model: str, messages: list[dict], params: dict[str, Any]
+        self, *, model: str, messages: list[dict], params: dict[str, Any], stop_loops: bool
     ) -> ChatResult:
         """One try. Raises ``Transient`` to be retried, ``ClientError`` to stop."""
         raise NotImplementedError
@@ -165,13 +201,18 @@ class BaseChatClient:
         model: str,
         messages: list[dict],
         params: dict[str, Any],
+        stop_loops: bool = False,
     ) -> ChatResult:
+        """``stop_loops`` streams the reply and stops it once it repeats itself without
+        end (``loops.py``); the result's finish_reason is then ``FINISH_LOOP``."""
         async with self._semaphore:
             attempts = self._retry.attempts
             failure = "no attempt made"
             for attempt in range(attempts):
                 try:
-                    return await self._attempt(model=model, messages=messages, params=params)
+                    return await self._attempt(
+                        model=model, messages=messages, params=params, stop_loops=stop_loops
+                    )
                 except Transient as exc:
                     failure = str(exc)
                 if attempt + 1 < attempts:
@@ -210,10 +251,12 @@ class ChatClient(BaseChatClient):
         )
 
     async def _attempt(
-        self, *, model: str, messages: list[dict], params: dict[str, Any]
+        self, *, model: str, messages: list[dict], params: dict[str, Any], stop_loops: bool
     ) -> ChatResult:
         start = time.perf_counter()
         try:
+            if stop_loops:
+                return await self._stream(model, messages, params, start)
             response = await self._client.chat.completions.create(
                 model=model, messages=messages, **_request_kwargs(params)
             )
@@ -238,6 +281,96 @@ class ChatClient(BaseChatClient):
             raise ClientError(
                 f"model {model}: malformed chat completion reply, not retried"
             ) from None
+
+    async def _stream(
+        self, model: str, messages: list[dict], params: dict[str, Any], start: float
+    ) -> ChatResult:
+        """Collect a streamed reply, closing the connection if it loops (llama-server
+        then stops generating). Connection and HTTP errors are left to ``_attempt``."""
+        kwargs = _request_kwargs(params)
+        kwargs["stream"] = True
+        kwargs.setdefault("stream_options", {"include_usage": True})
+        content: list[str] = []
+        reasoning: list[str] = []
+        content_loop, reasoning_loop = LoopDetector(), LoopDetector()
+        usage: dict[str, int] = {}
+        served_model: str | None = None
+        finish_reason: str | None = None
+        got_choice = False
+        finished = False  # the finish reason came, and all text up to it was accepted
+        pieces = 0
+        stream = await self._client.chat.completions.create(
+            model=model, messages=messages, **kwargs
+        )
+        try:
+            async for chunk in stream:
+                served_model = chunk.model or served_model
+                usage = _usage_dict(chunk.usage) or usage
+                # Only the first choice counts, as in a plain reply. There is none in the
+                # last chunk, which holds only the usage.
+                choice = next((c for c in chunk.choices or [] if (c.index or 0) == 0), None)
+                if choice is None:
+                    continue
+                got_choice = True
+                finish_reason = choice.finish_reason or finish_reason
+                text = None if choice.delta is None else choice.delta.content
+                thought = getattr(choice.delta, "reasoning_content", None)
+                if not isinstance(text, str | None) or not isinstance(thought, str | None):
+                    raise TypeError("a delta that is not text")
+                if text or thought:
+                    pieces += 1
+                looping = False
+                if thought is not None:
+                    reasoning.append(thought)
+                    looping = reasoning_loop.feed(thought)
+                if text:
+                    content.append(text)
+                    looping = content_loop.feed(text) or looping
+                # A reply the server has finished is never called a loop.
+                if looping and finish_reason is None:
+                    finish_reason = FINISH_LOOP
+                    break
+                finished = finish_reason is not None
+        # Whatever goes wrong once the reply is finished costs at most its usage.
+        except openai.APIConnectionError:  # timeouts included
+            if not finished:
+                raise
+        except openai.APIError as exc:
+            if not finished:
+                raise _stream_error(model, exc) from None
+        except httpx2.RequestError, OSError:
+            # The SDK wraps errors in reading; these come from its closing the response
+            # once all of it was read.
+            pass
+        except AttributeError, IndexError, KeyError, TypeError, ValueError:
+            if not finished:
+                raise ClientError(
+                    f"model {model}: malformed chat completion stream, not retried"
+                ) from None
+        finally:
+            with suppress(Exception):  # a failed close must not cost the reply
+                await stream.close()
+            # An error in closing the response can take the place of a cancellation.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+        if not got_choice:
+            # Such as an error object with status 200, or a server that does not stream.
+            raise ClientError(f"model {model}: malformed chat completion stream, not retried")
+        if finish_reason is None:
+            raise Transient("the stream ended early")
+        if finish_reason == FINISH_LOOP and not usage:
+            # The server reports usage only at the end, which was not reached. It sends
+            # about one chunk per token, so the chunk count stands in.
+            usage = {"completion_tokens": pieces}
+        return _build_result(
+            content="".join(content),
+            reasoning_field="".join(reasoning) if reasoning else None,
+            usage=usage,
+            latency_s=time.perf_counter() - start,
+            served_model=served_model,
+            finish_reason=finish_reason,
+        )
 
     async def served_model(self, model: str) -> ServedModel:
         """The llama.cpp model this endpoint serves for ``model``, from ``GET /models``.

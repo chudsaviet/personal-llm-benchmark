@@ -50,6 +50,8 @@ class Model:
     model: str
     system_prompt: str | None = None
     params: Mapping[str, Any] = field(default_factory=dict)
+    # Under test, stop a reply that repeats itself without end (openai endpoints only).
+    stop_loops: bool = True
 
 
 # Verdicts per answer; an item's score is their mean.
@@ -192,7 +194,7 @@ def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> 
             where,
             body,
             required=("endpoint",),
-            optional=("model", "system_prompt", "params"),
+            optional=("model", "system_prompt", "params", "stop_loops"),
         )
         endpoint = _string(path, where, body, "endpoint")
         if endpoint not in endpoints:
@@ -205,12 +207,16 @@ def _parse_models(path: Path, value: Any, endpoints: Mapping[str, Endpoint]) -> 
             model = DEFAULT_OPENAI_MODEL
         else:
             _fail(path, where, f"model is required for {kind} endpoints")
+        stop_loops = body.get("stop_loops", True)
+        if not isinstance(stop_loops, bool):
+            _fail(path, where, "stop_loops must be true or false")
         models[name] = Model(
             name=name,
             endpoint=endpoint,
             model=model,
             system_prompt=_optional_string(path, where, body, "system_prompt"),
             params=_params(path, where, body.get("params"), kind),
+            stop_loops=stop_loops,
         )
     return models
 

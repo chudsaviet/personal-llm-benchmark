@@ -28,6 +28,7 @@ ITEMS_HEADER = (
     "tokens",
     "latency_s",
     "truncated",
+    "looped",
 )
 
 GROUPS_HEADER = (
@@ -79,6 +80,7 @@ def format_items_csv(summary: Summary) -> str:
             item.tokens,
             _cell(item.latency_s),
             "true" if item.truncated else "false",
+            "true" if item.looped else "false",
         ]
         for item in summary.items
     ]

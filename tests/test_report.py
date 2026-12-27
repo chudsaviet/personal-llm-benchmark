@@ -255,6 +255,23 @@ def test_items_csv_quotes_names_blanks_unknown_latency_and_flags_truncation():
     assert "not judged: cut off at max_tokens" in format_html(summary)
 
 
+def test_reports_say_when_an_answer_was_stopped_in_a_loop():
+    answer = {"status": "ok", "answer": "", "truncated": True, "looped": True}
+    summary = build_summary(
+        run={"name": "r"},
+        judge_label=JUDGE,
+        threshold=0.3,
+        questions=_questions(),
+        answers={UUIDS[0]: answer},
+        verdicts={},
+        samples=1,
+    )
+    row = _csv_rows(format_items_csv(summary))[0]
+    assert (row["truncated"], row["looped"], row["score"]) == ("true", "true", "0.01")
+    assert "0.010 (not judged: stopped in a loop)" in format_markdown(summary)
+    assert "not judged: stopped in a loop" in format_html(summary)
+
+
 def test_groups_csv_has_overall_tag_and_source_rows():
     rows = _csv_rows(format_groups_csv(_summary()))
     assert rows[0]["kind"] == "all"

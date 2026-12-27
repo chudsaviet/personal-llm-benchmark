@@ -1,11 +1,21 @@
+import csv
 import json
 
 import pytest
-from helpers import JUDGE_API_MODEL, FakeEndpoint, llama_models, project_handler, write_project
+from helpers import (
+    ITEM_IDS,
+    JUDGE_API_MODEL,
+    FakeEndpoint,
+    chat_completion,
+    llama_models,
+    project_handler,
+    write_project,
+)
 
 from personal_llm_benchmark import cli
 from personal_llm_benchmark.cli import main
 from personal_llm_benchmark.client import ChatClient, RetryPolicy
+from personal_llm_benchmark.loops import WINDOW_CHARS
 
 
 @pytest.fixture
@@ -91,6 +101,51 @@ def test_run_creates_all_outputs_and_numbers_match(tmp_path, fake, capsys):
     assert "answer: 4 answered" in out
     assert "judge judge-m: 12 verdicts" in out
     assert f"Run directory: {run}" in out
+
+
+def _items_csv(run):
+    with (run / "items.csv").open(encoding="utf-8", newline="") as file:
+        return {row["id"]: row for row in csv.DictReader(file)}
+
+
+def test_looping_answer_is_not_judged_until_it_is_answered_again(tmp_path, monkeypatch, fake):
+    def loop_on_alpha(body, index):
+        if body["messages"][-1]["content"] == "Q alpha?":
+            text = "Wait, let me check. " * (WINDOW_CHARS // 10)
+            return 200, chat_completion("", reasoning_content=text)
+        return project_handler(body, index)
+
+    monkeypatch.setattr(fake, "_handler", loop_on_alpha)
+    config, questions = write_project(tmp_path)
+    common = ["--config", str(config), "--questions", str(questions)]
+    alpha = ITEM_IDS[0]
+
+    assert main(["run", *common, "--model", "under"]) == 0
+
+    run = _only_run(tmp_path)
+    verdicts_path = run / "judgments" / "judge-m" / "verdicts.jsonl"
+    judge_calls = [body for body in fake.requests if body["model"] == JUDGE_API_MODEL]
+    assert len(judge_calls) == 3 * 3  # none for the looping answer
+    assert not any(body.get("stream") for body in judge_calls)
+    assert alpha not in {record["id"] for record in _jsonl(verdicts_path)}
+    items = _items_csv(run)
+    assert (items[alpha]["score"], items[alpha]["looped"]) == ("0.01", "true")
+    assert [items[other]["looped"] for other in ITEM_IDS[1:]] == ["false"] * 3
+    summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
+    assert summary["judged_items"] == 4
+    assert summary["score"] == pytest.approx((0.01 + 0.6 + 0.1 + 0.9) / 4)
+
+    # Asked again, the question gets a whole answer, which is judged like any other.
+    monkeypatch.setattr(fake, "_handler", project_handler)
+    asked = len(fake.requests)
+    existing = [*common, "--run", str(run)]
+    assert main(["answer", *existing, "--reanswer-truncated"]) == 0
+    assert len(fake.requests) == asked + 1
+    assert main(["judge", *existing]) == 0
+    assert len(fake.requests) == asked + 1 + 3
+    assert main(["report", *existing]) == 0
+    row = _items_csv(run)[alpha]
+    assert (row["score"], row["truncated"], row["looped"]) == ("0.9", "false", "false")
 
 
 def test_compare_two_runs_over_shared_items(tmp_path, fake, capsys):

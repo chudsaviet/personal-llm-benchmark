@@ -57,6 +57,7 @@ src/personal_llm_benchmark/
   config.py         load and validate config.yaml, apply CLI overrides
   questions.py      load and validate question files (FORMAT.md)
   client.py         async OpenAI-compatible client: semaphore, retries, timeouts
+  loops.py          detect a reply stuck in a loop while it is streamed
   answer.py         answer stage
   judge.py          judge stage: prompt, schema, validation, sampling
   scoring.py        pure functions: per-item score, overall score, failure rate, breakdowns
@@ -108,6 +109,7 @@ models:
     model: qwen3-32b-q4        # name sent in the request; optional for openai endpoints
     system_prompt: null        # plain chat by default
     params: {temperature: 0.7, max_tokens: 4096}
+    stop_loops: true           # default: stop a reply that repeats itself without end
   big-hosted:
     endpoint: provider-a
     model: provider-a-large
@@ -191,12 +193,28 @@ These two modules are the only ones that do network I/O.
 - **Timeouts:** `retry.timeout_s` bounds reads, writes and the wait for a
   pooled connection. Opening a connection gets at most 10 seconds, so a
   server that is down or unreachable fails fast even with a long timeout.
+- **Loops:** answers of the model under test are streamed from `openai`
+  endpoints, so that a reply stuck in a loop can be stopped before it reaches
+  `max_tokens`. `loops.py` checks the reasoning and the answer text, each on
+  its own, every 2000 characters: a loop is one block repeated exactly, back
+  to back, at least 10 times over at least 56000 characters, within the last
+  64000. That is roughly 14000 tokens of prose, and more for loops of short
+  tokens, so with a small `max_tokens` many loops simply run to the limit. The
+  bar is deliberately high: stopping a good answer (a large zero matrix, say)
+  is much worse than missing a loop. On a loop the client
+  closes the connection, which makes llama-server stop generating. Loops whose
+  text keeps changing (such as a rising counter) are not found. `stop_loops: false`
+  on a model switches this off and asks for the whole reply at once,
+  which also suits a server that cannot stream. Judge calls and `anthropic`
+  endpoints are not checked. A stream that ends without a finish reason is
+  retried like a broken connection.
 - **Reasoning output:** when a server returns thinking text separately (such
   as llama.cpp's `reasoning_content`) or inline in `<think>` tags, the client
   splits it from the final answer. Both are stored; only the final answer is
   judged.
-- Every call returns the text, the token usage the server reported, the
-  latency and the model name the server echoed back.
+- Every call returns the text, the token usage, the latency and the model name
+  the server echoed back. The usage is what the server reported, except for a
+  reply stopped in a loop, where it is a count of streamed chunks (see answer).
 
 ## Stages
 
@@ -224,6 +242,13 @@ often with an empty answer after long reasoning) is saved as an ok record with
 `"truncated": true`, as it was cut. An answer that does not fit in the token
 limit is a non-answer: it is never sent to the judge, and its item score is
 always 0.01. Any verdicts it already has are ignored.
+
+A reply the client stopped because it was looping (Model client) is treated the
+same way. Its record has `"looped": true` as well as `"truncated": true`. The
+server never got to report its token usage, so `completion_tokens` is the number
+of streamed chunks, about one per token, and `prompt_tokens` is missing. Such
+replies are shorter than they would have been, so mean latency and token totals
+are not comparable with runs made before loops were stopped.
 
 ### judge
 
@@ -315,8 +340,11 @@ Outputs:
   `compare`.
 - **`items.csv`:** one row per judged item (run, model, served model,
   quantization, id, name, source, tags,
-  score, sample scores, spread, tokens, latency, and `truncated`: `true`
-  when the answer hit the token limit), for spreadsheets and plotting. Tags
+  score, sample scores, spread, tokens, latency, `truncated`: `true`
+  when the answer hit the token limit or was stopped in a loop, and `looped`:
+  `true` only when the client stopped the reply in a loop, so `false` in runs
+  made before that existed or with `stop_loops: false`), for spreadsheets and
+  plotting. `report --run DIR` rewrites an old run's file with the new column. Tags
   and sample scores are joined with `;`; an unknown latency is an empty
   cell. Like `summary.json`, it holds no question or answer text.
 - **`groups.csv`:** one row for the whole run (`kind` = `all`, left out
@@ -408,6 +436,11 @@ Running a stage again on the same run directory continues where it stopped:
 - If a question's text changed since it was answered (its hash no longer
   matches), the stage stops and says so, rather than mixing old and new
   versions. `--reanswer-changed` answers those items again.
+- Truncated answers, stopped loops included, are `ok` records, so `answer` skips
+  them. `--reanswer-truncated` asks for them again, say after raising
+  `max_tokens` or setting `stop_loops: false`. If the question changed too,
+  `--reanswer-changed` is still needed. `judge` then judges the new answers.
+  `run.json` keeps the settings the run was started with.
 - `report` works on incomplete runs too, but shows the coverage (for example
   "182 of 200 items judged") and marks the result as incomplete. An item with
   fewer than `samples` current verdicts is not judged. If its verdicts judged

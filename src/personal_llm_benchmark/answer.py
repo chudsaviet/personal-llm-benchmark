@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from personal_llm_benchmark.client import BaseChatClient, ChatResult, ClientError
+from personal_llm_benchmark.client import FINISH_LOOP, BaseChatClient, ChatResult, ClientError
 from personal_llm_benchmark.config import Model
 from personal_llm_benchmark.eta import Eta
 from personal_llm_benchmark.questions import Question
@@ -89,6 +89,7 @@ async def run_answers(
     model: Model,
     client: BaseChatClient,
     reanswer_changed: bool = False,
+    reanswer_truncated: bool = False,
     limit: int | None = None,
     eta: Eta | None = None,
     parallelism: int = 1,
@@ -98,7 +99,9 @@ async def run_answers(
 
     Raises ChangedQuestionError before any request is
     made if a finished answer exists for a question whose text has changed, unless
-    `reanswer_changed` is set. `limit` caps the number of model calls.
+    `reanswer_changed` is set. With `reanswer_truncated`, answers that were cut off at
+    max_tokens or stopped in a loop count as unfinished, unless the question changed.
+    `limit` caps the number of model calls.
     At most ``parallelism`` questions are in flight at once (the endpoint's
     ``concurrency`` caps them too).
     With ``eta``, each progress line ends with the estimated time left. ``position``
@@ -117,9 +120,10 @@ async def run_answers(
         last = existing.get(question.id)
         if last is not None and last.get("status") == "ok":
             if last.get("question_sha256") == current_hash:
-                stats.skipped += 1
-                continue
-            if not reanswer_changed:
+                if not (reanswer_truncated and last.get("truncated")):
+                    stats.skipped += 1
+                    continue
+            elif not reanswer_changed:
                 changed.append(question.id)
                 continue
         pending.append((question, current_hash))
@@ -169,6 +173,7 @@ async def run_answers(
                 model=model.model,
                 messages=_build_messages(question, model),
                 params=dict(model.params),
+                stop_loops=model.stop_loops,
             )
         except ClientError as exc:
             # ClientError messages never include question or answer text.
@@ -187,8 +192,11 @@ async def run_answers(
             return
         # finish_reason "length" means max_tokens ran out, often inside the model's
         # reasoning, so the reply may be cut short or empty. It is still saved as ok,
-        # so it is not asked again, but it is never judged: scoring gives it a fixed score.
-        truncated = result.finish_reason == "length"
+        # so it is asked again only with ``reanswer_truncated``, but it is never judged:
+        # scoring gives it a fixed score.
+        # A looping reply, which the client stopped, would have ended the same way.
+        looped = result.finish_reason == FINISH_LOOP
+        truncated = looped or result.finish_reason == "length"
         record: dict[str, Any] = {
             "id": question.id,
             "question_sha256": current_hash,
@@ -202,10 +210,14 @@ async def run_answers(
         }
         if truncated:
             record["truncated"] = True
+        if looped:
+            record["looped"] = True
         append_jsonl(run.answers_path, record)
         stats.ok += 1
         log.debug("answer to %s:\n%s", question.id, indent(result.answer))
-        if truncated:
+        if looped:
+            progress(question, f"stopped in a loop after {result.latency_s:.1f}s")
+        elif truncated:
             progress(question, f"cut off at max_tokens after {result.latency_s:.1f}s")
         else:
             progress(question, f"answered in {result.latency_s:.1f}s")
